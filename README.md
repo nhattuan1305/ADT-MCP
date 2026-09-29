@@ -93,7 +93,9 @@ Read / navigate:
 - `list_systems`, `list_package`, `search_objects`
 - `get_source`, `get_source_by_uri`, `get_class_method_source`,
   `get_class_include`, `get_object_structure`, `get_package_source`
-- `grep_package`, `find_references` (where-used), `cds_dependencies`
+  (`get_source` with `object_type=MSAG` returns message class texts)
+- `grep_package` (also scans class local includes), `find_references`
+  (where-used), `cds_dependencies`
 - `get_context` (object + compressed dependencies: CDS/BDEF/CLAS)
 - `get_revisions`, `get_revision_source`, `compare_source`
 - `syntax_check`, `run_unit_tests` (ABAP Unit), `data_preview` (CDS/SQL data)
@@ -113,6 +115,41 @@ Debug (gated by `allow_debug`, see below):
 - `run_class` (IF_OO_ADT_CLASSRUN — Eclipse's F9)
 
 Cookie maintenance: `refresh_cookies_for`.
+
+## Reading large classes
+
+Do not read a large class in full. Get the outline first, then fetch only
+the part you need:
+
+```
+get_object_structure(system, class_name)
+  → per part (main / local include): CLASS blocks and methods with line ranges
+    implementations (421 lines)
+      lhc_zi_mi902_01 DEFINITION 1-70
+      lhc_zi_mi902_01 IMPLEMENTATION 72-421
+        process 77-190
+        get_data 282-342
+
+get_class_method_source(system, class_name, method, local_class?)
+  → one METHOD…ENDMETHOD block, also from local classes (RAP lhc_*/lsc_*)
+    * lhc_zi_mi902_01=>get_data  implementations:282-342
+
+get_class_include(system, class_name, include, start_line?, end_line?)
+get_source(system, object_type, name, ..., start_line?, end_line?)
+  → only that line range (1-based, inclusive), e.g. a DEFINITION block
+```
+
+- The outline skips includes that only hold the SAP template comment.
+- A method implemented by several local classes (e.g. `validate` in
+  `lhc_a` and `lhc_b`) returns the candidates; call again with
+  `local_class`.
+- Interface methods are named as in the source: `if_rap_query_provider~select`.
+- Line numbers are per part, so they match `get_class_include` and the
+  header of `get_class_method_source`.
+
+Measured on HAX: `ZBP_I_MI902_01` is 16,728 characters in full (main + 4
+includes); its outline is 351 characters and one method (`get_data`) is
+1,604.
 
 ## Debugging
 

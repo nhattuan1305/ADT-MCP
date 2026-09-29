@@ -621,6 +621,32 @@ def _localname(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
+MESSAGE_CLASS_ACCEPT = "application/vnd.sap.adt.mc.messageclass+xml"
+
+
+def parse_message_class(data: bytes) -> str:
+    """Render an ADT message class (MSAG) document as 'NNN  text' lines."""
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as e:
+        return f"Error: cannot parse message class XML: {e}"
+    attrs = {_localname(k): v for k, v in root.attrib.items()}
+    header = f"Message class {attrs.get('name', '')}"
+    if attrs.get("description"):
+        header += f" — {attrs['description']}"
+    if attrs.get("language"):
+        header += f" (language {attrs['language']})"
+    lines = [header]
+    for el in root.iter():
+        if _localname(el.tag) != "messages":
+            continue
+        a = {_localname(k): v for k, v in el.attrib.items()}
+        lines.append(f"{a.get('msgno', '')}  {a.get('msgtext', '')}")
+    if len(lines) == 1:
+        lines.append("(no messages)")
+    return "\n".join(lines)
+
+
 def parse_nodestructure(data: bytes) -> list[dict]:
     """Parse a repository/nodestructure response into object dicts."""
     if not data:
@@ -664,18 +690,69 @@ def parse_search(data: bytes) -> list[dict]:
     return out
 
 
-def extract_method(source: str, method: str) -> str | None:
-    """Return the METHOD <method> … ENDMETHOD block from class source."""
+_CLASS_START = re.compile(r"^\s*CLASS\s+([\w/]+)\s+(DEFINITION|IMPLEMENTATION)\b",
+                          re.IGNORECASE)
+_CLASS_NO_BODY = re.compile(r"\b(DEFERRED|LOAD|LOCAL\s+FRIENDS)\b",
+                            re.IGNORECASE)
+_CLASS_END = re.compile(r"^\s*ENDCLASS\s*\.", re.IGNORECASE)
+_METHOD_START = re.compile(r"^\s*METHOD\s+([\w~/]+)", re.IGNORECASE)
+# Bare keyword at line start; excludes CLASS-METHODS / CLASS-DATA / METHODS.
+_CLASS_KW = re.compile(r"^\s*CLASS(?=\s|$)", re.IGNORECASE)
+_METHOD_KW = re.compile(r"^\s*METHOD(?=\s|$)", re.IGNORECASE)
+_METHOD_END = re.compile(r"^\s*ENDMETHOD\s*\.", re.IGNORECASE)
+
+
+def outline_source(source: str) -> list[dict]:
+    """CLASS blocks of an ABAP source with 1-based line ranges.
+
+    Each block: {name, kind, start, end, methods: [(name, start, end)]}.
+    Methods are only collected inside IMPLEMENTATION blocks.
+    """
     lines = source.splitlines()
-    start = re.compile(rf"^\s*METHOD\s+{re.escape(method)}\s*\.", re.IGNORECASE)
-    end = re.compile(r"^\s*ENDMETHOD\s*\.", re.IGNORECASE)
-    for i, line in enumerate(lines):
-        if start.match(line):
-            for j in range(i, len(lines)):
-                if end.match(lines[j]):
-                    return "\n".join(lines[i:j + 1])
-            return "\n".join(lines[i:])
-    return None
+
+    def statement(i: int) -> str:
+        # A statement may wrap anywhere; read up to the closing period.
+        parts = []
+        for line in lines[i:]:
+            code = line.split('"', 1)[0]
+            parts.append(code)
+            if "." in code:
+                break
+        return " ".join(parts)
+
+    blocks, cur, meth = [], None, None
+    for n, line in enumerate(lines, 1):
+        if cur is None:
+            if not _CLASS_KW.match(line):
+                continue
+            stmt = statement(n - 1)
+            m = _CLASS_START.match(stmt)
+            if m and not _CLASS_NO_BODY.search(stmt):
+                cur = {"name": m.group(1), "kind": m.group(2).upper(),
+                       "start": n, "end": n, "methods": []}
+            continue
+        if cur["kind"] == "IMPLEMENTATION":
+            if meth is None:
+                m = (_METHOD_START.match(statement(n - 1))
+                     if _METHOD_KW.match(line) else None)
+                if m:
+                    meth = (m.group(1), n)
+            elif _METHOD_END.match(line):
+                cur["methods"].append((meth[0], meth[1], n))
+                meth = None
+        if _CLASS_END.match(line):
+            cur["end"] = n
+            blocks.append(cur)
+            cur, meth = None, None
+    return blocks
+
+
+def slice_lines(text: str, start: int | None, end: int | None) -> str:
+    """Lines start..end of text, 1-based and inclusive; None means open."""
+    if start is None and end is None:
+        return text
+    lines = text.splitlines()
+    return "\n".join(lines[(start or 1) - 1:end])
 
 
 def parse_revision_feed(data: bytes) -> list[dict]:
@@ -1020,21 +1097,6 @@ def parse_usage_references(data: bytes) -> list[dict]:
     return out
 
 
-def list_method_decls(source: str) -> list[str]:
-    """Return declared method names (METHODS / CLASS-METHODS) in order."""
-    pat = re.compile(r"^\s*(?:CLASS-METHODS|METHODS)\s+([A-Za-z_]\w*)",
-                     re.IGNORECASE)
-    seen, out = set(), []
-    for line in source.splitlines():
-        m = pat.match(line)
-        if m:
-            n = m.group(1).upper()
-            if n not in seen:
-                seen.add(n)
-                out.append(n)
-    return out
-
-
 # Create templates: type -> (creation_path, root_elem, ns_decl, adt_type,
 #                            content_type, source_capable)
 CREATE_TYPES = {
@@ -1251,10 +1313,11 @@ class ADTClient:
                                    body, content_type)
         return resp
 
-    def _fetch_source(self, system: System, url: str, label: str) -> str:
+    def _fetch_source(self, system: System, url: str, label: str,
+                      accept: str = "text/plain") -> str:
         """GET a source URL; return text or a human-readable error string."""
         try:
-            resp = self._get(system, url, "text/plain")
+            resp = self._get(system, url, accept)
         except httpx.HTTPError as e:
             return f"Error: request failed: {e}"
         if resp.status_code == 200:
@@ -1272,11 +1335,23 @@ class ADTClient:
 
     def get_source(self, system: System, object_type: str, name: str,
                    function_group: str | None = None) -> str:
+        if object_type.upper() == "MSAG":
+            return self.get_message_class(
+                system, f"/sap/bc/adt/messageclass/{name.lower()}")
         try:
             url = self.source_url(system, object_type, name, function_group)
         except ValueError as e:
             return f"Error: {e}"
         return self._fetch_source(system, url, f"{object_type} {name}")
+
+    def get_message_class(self, system: System, path: str) -> str:
+        """Message class texts. MSAG has no /source/main; ADT serves it as XML."""
+        url = (f"{base_url(system.url)}{path.rstrip('/')}"
+               f"?sap-client={system.client}&sap-language={system.language}")
+        text = self._fetch_source(system, url, path, MESSAGE_CLASS_ACCEPT)
+        if text.startswith("Error:"):
+            return text
+        return parse_message_class(text.encode("utf-8"))
 
     def test_connection(self, system: System) -> str:
         url = f"{base_url(system.url)}/sap/bc/adt/discovery"
@@ -1330,13 +1405,16 @@ class ADTClient:
         """Fetch source for any object given its ADT URI (from list/search)."""
         if not uri:
             return "Error: empty uri"
+        if "/sap/bc/adt/messageclass/" in uri:
+            return self.get_message_class(system, uri)
         path = uri if "/source/main" in uri else uri.rstrip("/") + "/source/main"
         url = (f"{base_url(system.url)}{path}"
                f"?sap-client={system.client}&sap-language={system.language}")
         return self._fetch_source(system, url, uri)
 
     def get_class_include(self, system: System, class_name: str,
-                          include: str) -> str:
+                          include: str, start_line: int | None = None,
+                          end_line: int | None = None) -> str:
         inc = include.lower()
         if inc not in CLASS_INCLUDES:
             return (f"Error: invalid include {include!r}; "
@@ -1344,23 +1422,80 @@ class ADTClient:
         url = (f"{base_url(system.url)}/sap/bc/adt/oo/classes/"
                f"{class_name.upper()}/includes/{inc}"
                f"?sap-client={system.client}&sap-language={system.language}")
-        return self._fetch_source(system, url, f"{class_name} {inc}")
+        src = self._fetch_source(system, url, f"{class_name} {inc}")
+        if src.startswith("Error:"):
+            return src
+        return slice_lines(src, start_line, end_line)
+
+    def _class_parts(self, system: System,
+                     class_name: str) -> list[tuple[str, str]] | str:
+        """(part, source) for main + every local include, fetched at once.
+
+        Returns the main source error as a string when the class is not
+        readable; includes that fail are skipped.
+        """
+        parts = ["main"] + sorted(CLASS_INCLUDES)
+
+        def fetch(part: str) -> str:
+            if part == "main":
+                return self.get_source(system, "CLAS", class_name)
+            return self.get_class_include(system, class_name, part)
+
+        with ThreadPoolExecutor(max_workers=len(parts)) as ex:
+            srcs = list(ex.map(fetch, parts))
+        if srcs[0].startswith("Error:"):
+            return srcs[0]
+        return [(p, s) for p, s in zip(parts, srcs)
+                if not s.startswith("Error:")]
+
+    def class_outline(self, system: System, class_name: str) -> str:
+        """Compact map of a class: CLASS blocks and methods with line ranges,
+        per part (main or local include). Empty template includes are left
+        out."""
+        parts = self._class_parts(system, class_name)
+        if isinstance(parts, str):
+            return parts
+        out = []
+        for part, src in parts:
+            blocks = outline_source(src)
+            if not blocks:
+                continue
+            out.append(f"{part} ({len(src.splitlines())} lines)")
+            for b in blocks:
+                out.append(f"  {b['name']} {b['kind']} {b['start']}-{b['end']}")
+                out += [f"    {m} {s}-{e}" for m, s, e in b["methods"]]
+        return "\n".join(out) if out else f"(no CLASS blocks in {class_name})"
 
     def get_class_method_source(self, system: System, class_name: str,
-                                method: str) -> str:
-        source = self.get_source(system, "CLAS", class_name)
-        if source.startswith("Error:"):
-            return source
-        block = extract_method(source, method.upper())
-        if block is None:
-            return f"Error: method {method} not found in class {class_name}"
-        return block
+                                method: str,
+                                local_class: str | None = None) -> str:
+        """METHOD…ENDMETHOD block, searched in main and the local includes.
 
-    def object_structure(self, system: System, class_name: str) -> list[str] | str:
-        source = self.get_source(system, "CLAS", class_name)
-        if source.startswith("Error:"):
-            return source
-        return list_method_decls(source)
+        Starts with a header line '* class=>method  part:start-end'. When the
+        method exists in several classes, returns the candidates instead;
+        pass local_class to pick one.
+        """
+        parts = self._class_parts(system, class_name)
+        if isinstance(parts, str):
+            return parts
+        want, owner = method.lower(), (local_class or "").lower()
+        hits = []
+        for part, src in parts:
+            for b in outline_source(src):
+                if owner and b["name"].lower() != owner:
+                    continue
+                for m, s, e in b["methods"]:
+                    if m.lower() == want:
+                        hits.append((b["name"], m, part, s, e, src))
+        if not hits:
+            where = f" of {local_class}" if local_class else ""
+            return f"Error: method {method}{where} not found in class {class_name}"
+        if len(hits) > 1:
+            cands = ", ".join(f"{c} ({p}:{s}-{e})" for c, _, p, s, e, _ in hits)
+            return (f"Error: method {method} found in {len(hits)} classes: "
+                    f"{cands} — pass local_class")
+        cls, name, part, s, e, src = hits[0]
+        return f"* {cls}=>{name}  {part}:{s}-{e}\n" + slice_lines(src, s, e)
 
     def list_package(self, system: System, package: str,
                      recursive: bool = False) -> list[dict] | str:
@@ -1460,13 +1595,35 @@ class ADTClient:
         if isinstance(objs, str):
             return objs
         sources = [o for o in objs if o["type"] != "DEVC/K" and o["uri"]]
+        # Local classes (e.g. RAP handlers lhc_*/lsc_*) live in the class
+        # includes, not in source/main, so scan those too.
+        # (label, uri, is_include). The object itself goes through
+        # get_source_by_uri, which also handles message classes.
+        targets = []
+        for o in sources[:max_objects]:
+            targets.append((o["name"], o["uri"], False))
+            if o["type"].startswith("CLAS"):
+                base = o["uri"].rstrip("/").removesuffix("/source/main")
+                targets += [(f"{o['name']}[{inc}]", f"{base}/includes/{inc}",
+                             True) for inc in sorted(CLASS_INCLUDES)]
+
+        def fetch(target: tuple[str, str, bool]) -> str:
+            _, path, is_include = target
+            if not is_include:
+                return self.get_source_by_uri(system, path)
+            url = (f"{base_url(system.url)}{path}?sap-client={system.client}"
+                   f"&sap-language={system.language}")
+            return self._fetch_source(system, url, path)
+
+        with ThreadPoolExecutor(max_workers=min(8, len(targets) or 1)) as ex:
+            srcs = list(ex.map(fetch, targets))
         matches = []
-        for o, src in self._fetch_sources(system, sources[:max_objects]):
+        for (label, _, _), src in zip(targets, srcs):
             if src.startswith("Error:"):
                 continue
             for n, line in enumerate(src.splitlines(), 1):
                 if rx.search(line):
-                    matches.append(f"{o['name']}:{n}: {line.strip()}")
+                    matches.append(f"{label}:{n}: {line.strip()}")
         if not matches:
             return f"No matches for {pattern!r} in package {package}"
         return "\n".join(matches)

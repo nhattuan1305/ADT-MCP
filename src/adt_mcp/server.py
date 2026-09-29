@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, HTMLResponse, PlainTextResponse
 from .paths import cookies_dir as _cookies_dir, web_dir as _web_dir
 from .registry import System, SystemRegistry
-from .adt_client import ADTClient
+from .adt_client import ADTClient, slice_lines
 from .cookie_refresh import refresh_cookies, interactive_login, cdp_capture
 from . import debugger as dbg
 from .debug_pool import DebugError, DebugSessionPool
@@ -214,10 +214,19 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("get_source")
     def get_source(system: str, object_type: str, name: str,
-                   function_group: str | None = None) -> str:
-        """Fetch ABAP source. object_type CLAS/PROG/INTF/INCL/FUGR/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU; FUGR needs function_group."""
-        return resolve_and_get(registry, adt, system, object_type,
-                               name, function_group)
+                   function_group: str | None = None,
+                   start_line: int | None = None,
+                   end_line: int | None = None) -> str:
+        """Fetch ABAP source. object_type CLAS/PROG/INTF/INCL/FUGR/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU, or MSAG for message class texts; FUGR needs function_group.
+
+        start_line/end_line (1-based, inclusive) return only that range. For a
+        large class, call get_object_structure first.
+        """
+        src = resolve_and_get(registry, adt, system, object_type,
+                              name, function_group)
+        if src.startswith("Error:"):
+            return src
+        return slice_lines(src, start_line, end_line)
 
     def _resolve(system: str):
         """Return (System, None) or (None, error_text)."""
@@ -267,32 +276,43 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         return adt.get_source_by_uri(sys, uri)
 
     @tool("get_class_method_source")
-    def get_class_method_source(system: str, class_name: str,
-                                method: str) -> str:
-        """Fetch a single METHOD…ENDMETHOD block from a class."""
+    def get_class_method_source(system: str, class_name: str, method: str,
+                                local_class: str | None = None) -> str:
+        """Fetch one METHOD…ENDMETHOD block, also from local classes (RAP lhc_*/lsc_*).
+
+        method may be an interface method (if_x~run). If several classes
+        implement it, the candidates are returned: pass local_class to pick.
+        """
         sys, err = _resolve(system)
         if err:
             return err
-        return adt.get_class_method_source(sys, class_name, method)
+        return adt.get_class_method_source(sys, class_name, method, local_class)
 
     @tool("get_class_include")
-    def get_class_include(system: str, class_name: str, include: str) -> str:
-        """Fetch a class include: definitions | implementations | macros | testclasses."""
+    def get_class_include(system: str, class_name: str, include: str,
+                          start_line: int | None = None,
+                          end_line: int | None = None) -> str:
+        """Fetch a class include: definitions | implementations | macros | testclasses.
+
+        start_line/end_line (1-based, inclusive) return only that range.
+        """
         sys, err = _resolve(system)
         if err:
             return err
-        return adt.get_class_include(sys, class_name, include)
+        return adt.get_class_include(sys, class_name, include,
+                                     start_line, end_line)
 
     @tool("get_object_structure")
     def get_object_structure(system: str, class_name: str) -> str:
-        """List the declared method names of a class (outline)."""
+        """Outline of a class: CLASS blocks and methods with line ranges, for main and local includes.
+
+        Call this before reading a large class, then fetch only what you need
+        with get_class_method_source or a line range.
+        """
         sys, err = _resolve(system)
         if err:
             return err
-        res = adt.object_structure(sys, class_name)
-        if isinstance(res, str):
-            return res
-        return "\n".join(res) if res else "(no methods declared)"
+        return adt.class_outline(sys, class_name)
 
     @tool("get_package_source")
     def get_package_source(system: str, package: str,
@@ -308,7 +328,9 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                      ignore_case: bool = False, max_objects: int = 100) -> str:
         """Regex-search the source of objects in a package.
 
-        Returns matches as NAME:line: text.
+        Classes are scanned together with their local includes (definitions,
+        implementations, macros, testclasses), where RAP handlers live.
+        Returns matches as NAME:line: text, or NAME[include]:line: text.
         """
         sys, err = _resolve(system)
         if err:
