@@ -212,3 +212,22 @@ def test_update_class_include_skips_create_when_include_exists():
         _system(), "ZCL_A", "testclasses", "x", activate=False)
     assert result.startswith("OK: updated")
     assert calls == ["lock", "put", "unlock"]
+
+
+def test_list_package_skips_typeless_error_node():
+    # SAP may return a typeless "Error loading node:" entry in the tree;
+    # it must not be listed as an object.
+    xml = (b'<?xml version="1.0" encoding="utf-8"?>'
+           b'<asx:abap version="1.0" xmlns:asx="http://www.sap.com/abapxml">'
+           b'<asx:values><DATA><TREE_CONTENT><SEU_ADT_REPOSITORY_OBJ_NODE>'
+           b'<OBJECT_TYPE/><OBJECT_NAME>Error loading node:</OBJECT_NAME>'
+           b'<TECH_NAME>The API state can be edited ...</TECH_NAME>'
+           b'<OBJECT_URI/></SEU_ADT_REPOSITORY_OBJ_NODE>'
+           b'<SEU_ADT_REPOSITORY_OBJ_NODE><OBJECT_TYPE>CLAS/OC</OBJECT_TYPE>'
+           b'<OBJECT_NAME>ZCL_A</OBJECT_NAME>'
+           b'<OBJECT_URI>/sap/bc/adt/oo/classes/zcl_a</OBJECT_URI>'
+           b'</SEU_ADT_REPOSITORY_OBJ_NODE></TREE_CONTENT>'
+           b'</DATA></asx:values></asx:abap>')
+    adt = _client(lambda request: httpx.Response(200, content=xml))
+    objs = adt.list_package(_system(), "ZPKG")
+    assert [(o["type"], o["name"]) for o in objs] == [("CLAS/OC", "ZCL_A")]

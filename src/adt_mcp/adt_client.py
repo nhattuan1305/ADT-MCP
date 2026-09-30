@@ -658,10 +658,13 @@ def parse_nodestructure(data: bytes) -> list[dict]:
             continue
         fields = {_localname(c.tag): (c.text or "").strip() for c in node}
         name = fields.get("OBJECT_NAME", "")
-        if not name:
+        obj_type = fields.get("OBJECT_TYPE", "")
+        # SAP may add a typeless "Error loading node:" entry next to the real
+        # objects (seen on S/4HANA Cloud); it is not an object.
+        if not name or not obj_type:
             continue
         out.append({
-            "type": fields.get("OBJECT_TYPE", ""),
+            "type": obj_type,
             "name": name,
             "uri": fields.get("OBJECT_URI", ""),
             "description": fields.get("DESCRIPTION", ""),
