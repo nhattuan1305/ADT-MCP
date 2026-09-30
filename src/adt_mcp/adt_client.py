@@ -2787,15 +2787,70 @@ class ADTClient:
                     return (child.text or "").strip()
         return "cloudDevelopment"
 
+    def _include_exists(self, system: System, root_url: str, inc: str) -> bool:
+        url = f"{root_url}/includes/{inc}?sap-client={system.client}"
+        try:
+            resp = self._get(system, url, "text/plain")
+        except httpx.HTTPError:
+            # Unknown: let the write itself report the real error.
+            return True
+        return resp.status_code != 404
+
+    def _create_include(self, system: System, root_url: str, class_name: str,
+                        inc: str, handle: str, transport: str | None,
+                        token: str, wk: dict) -> str | None:
+        """Create a missing local include (e.g. testclasses/CCAU) under lock.
+
+        A class gets its local includes lazily: Eclipse posts this when the
+        Test Classes tab is opened the first time. A PUT to an include that
+        was never created fails with "... has no inactive version".
+        """
+        url = f"{root_url}/includes?lockHandle={quote(handle, safe='')}"
+        if transport:
+            url += f"&corrNr={quote(transport, safe='')}"
+        body = (f'<?xml version="1.0" encoding="UTF-8"?>'
+                f'<class:abapClassInclude '
+                f'xmlns:class="http://www.sap.com/adt/oo/classes" '
+                f'xmlns:adtcore="http://www.sap.com/adt/core" '
+                f'adtcore:name="{class_name.upper()}" '
+                f'class:includeType="{inc}"/>').encode("utf-8")
+        headers = {"X-sap-adt-sessiontype": "stateful", "X-CSRF-Token": token,
+                   "Content-Type": "application/*"}
+        try:
+            resp = self._client.post(url, headers=headers, content=body, **wk)
+            if self._csrf_rejected(resp):
+                headers["X-CSRF-Token"] = self._csrf_token(system, force=True)
+                resp = self._client.post(url, headers=headers, content=body,
+                                         **wk)
+        except httpx.HTTPError as e:
+            return f"Error: create include {inc} request failed: {e}"
+        if resp.status_code in (200, 201):
+            return None
+        _exc, msg = parse_adt_exception(resp.content)
+        return (f"Error: create include {inc} failed (HTTP {resp.status_code}): "
+                f"{msg or resp.text[:300]}")
+
     def _edit_sequence(self, system: System, root_url: str, source_url: str,
-                       source: str, transport: str | None) -> str | None:
+                       source: str, transport: str | None,
+                       create_include: tuple[str, str] | None = None
+                       ) -> str | None:
+        """Lock, (optionally create a class include), PUT, unlock.
+
+        create_include is (class_name, include) for a local include that does
+        not exist yet.
+        """
         token = self._csrf_token(system)
         wk = self._write_kwargs(system)
         handle, err = self._lock(system, root_url, token, wk)
         if err:
             return err
-        put_err = self._put_source(system, source_url, source, handle,
-                                   transport, token, wk)
+        put_err = None
+        if create_include:
+            put_err = self._create_include(system, root_url, *create_include,
+                                           handle, transport, token, wk)
+        if not put_err:
+            put_err = self._put_source(system, source_url, source, handle,
+                                       transport, token, wk)
         unlocked = self._unlock(system, root_url, handle, token, wk)
         if put_err and not unlocked:
             return (put_err + f" — the object may remain locked on system "
@@ -2847,13 +2902,17 @@ class ADTClient:
         if gate:
             return gate
         root_url = self.object_root_url(system, "CLAS", class_name)
+        create_include = None
         if inc == "main":
             source_url = (f"{root_url}/source/main?sap-client={system.client}"
                           f"&sap-language={system.language}")
         else:
             source_url = (f"{root_url}/includes/{inc}?sap-client={system.client}"
                           f"&sap-language={system.language}")
-        err = self._edit_sequence(system, root_url, source_url, source, transport)
+            if not self._include_exists(system, root_url, inc):
+                create_include = (class_name, inc)
+        err = self._edit_sequence(system, root_url, source_url, source,
+                                  transport, create_include)
         if err:
             return err
         if activate:

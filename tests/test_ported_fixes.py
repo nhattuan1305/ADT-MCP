@@ -163,3 +163,52 @@ def test_write_keeps_cookie_rotated_during_csrf_fetch():
     assert result.startswith("OK: updated")
     assert "FETCHED" in seen["lock_cookie"]
     assert "ORIG" not in seen["lock_cookie"]
+
+
+def _include_handler(include_exists: bool, calls: list):
+    def handler(request):
+        url = str(request.url)
+        if request.method == "GET" and "discovery" in url:
+            return httpx.Response(200, headers={"x-csrf-token": "T"})
+        if request.method == "GET" and "/includes/testclasses" in url:
+            return httpx.Response(200 if include_exists else 404, text="")
+        if request.method == "GET":
+            return httpx.Response(
+                200, content=b'<r><adtcore:packageRef xmlns:adtcore="x" '
+                             b'adtcore:name="ZPKG"/></r>')
+        if "_action=LOCK" in url:
+            calls.append("lock")
+            return httpx.Response(
+                200, content=b'<a><DATA><LOCK_HANDLE>LH</LOCK_HANDLE></DATA></a>')
+        if "_action=UNLOCK" in url:
+            calls.append("unlock")
+            return httpx.Response(200)
+        if request.method == "POST" and url.split("?")[0].endswith("/includes"):
+            calls.append(("create", request.content.decode("utf-8"),
+                          request.url.params.get("lockHandle")))
+            return httpx.Response(201)
+        if request.method == "PUT":
+            calls.append("put")
+            return httpx.Response(200)
+        return httpx.Response(404)
+    return handler
+
+
+def test_update_class_include_creates_missing_test_include():
+    calls = []
+    result = _client(_include_handler(False, calls)).update_class_include(
+        _system(), "ZCL_A", "testclasses", "x", activate=False)
+    assert result.startswith("OK: updated")
+    assert calls[0] == "lock"
+    kind, body, handle = calls[1]
+    assert kind == "create" and handle == "LH"
+    assert 'class:includeType="testclasses"' in body
+    assert calls[2:] == ["put", "unlock"]
+
+
+def test_update_class_include_skips_create_when_include_exists():
+    calls = []
+    result = _client(_include_handler(True, calls)).update_class_include(
+        _system(), "ZCL_A", "testclasses", "x", activate=False)
+    assert result.startswith("OK: updated")
+    assert calls == ["lock", "put", "unlock"]
