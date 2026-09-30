@@ -58,6 +58,10 @@ def main() -> None:
         atexit.register(manager.close_all)
     try:
         mcp.run(transport="streamable-http")
+    except KeyboardInterrupt:
+        # Uvicorn has already shut down cleanly; it re-raises the captured
+        # Ctrl+C afterwards, which would only print a traceback.
+        pass
     finally:
         if manager is not None:
             manager.close_all()
