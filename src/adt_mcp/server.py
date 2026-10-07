@@ -13,6 +13,8 @@ from starlette.responses import JSONResponse, HTMLResponse, PlainTextResponse
 from .paths import cookies_dir as _cookies_dir, web_dir as _web_dir
 from .registry import System, SystemRegistry
 from .adt_client import ADTClient, slice_lines
+from .push_local import push_local as _push_local
+from .preview_batch import data_preview_batch as _data_preview_batch
 from .cookie_refresh import refresh_cookies, interactive_login, cdp_capture
 from . import debugger as dbg
 from .debug_pool import DebugError, DebugSessionPool
@@ -159,11 +161,12 @@ class SessionKeeper:
 
 CORE_TOOLS = {
     "list_systems", "check_connection", "list_package", "search_objects",
-    "get_source",
+    "get_source", "get_object_info",
     "get_source_by_uri", "get_context", "grep_package", "find_references",
     "update_source", "update_class_include", "create_object", "activate",
-    "syntax_check", "run_unit_tests", "data_preview", "refresh_cookies_for",
-    "clone_package",
+    "syntax_check", "run_unit_tests", "data_preview", "data_preview_batch",
+    "refresh_cookies_for",
+    "clone_package", "push_local",
 }
 
 
@@ -216,17 +219,54 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     def get_source(system: str, object_type: str, name: str,
                    function_group: str | None = None,
                    start_line: int | None = None,
-                   end_line: int | None = None) -> str:
+                   end_line: int | None = None,
+                   section: str | None = None,
+                   to_file: str | None = None) -> str:
         """Fetch ABAP source. object_type CLAS/PROG/INTF/INCL/FUGR/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU, or MSAG for message class texts; FUGR needs function_group.
 
         start_line/end_line (1-based, inclusive) return only that range. For a
         large class, call get_object_structure first.
+        section="public" (CLAS/INTF): only the public declarations (method
+        signatures, types, constants), comments removed.
+        to_file=<absolute path>: write the source to that file and return
+        only the file list + outline; then Grep/Read the file. A CLAS also
+        writes its non-empty includes next to it (.locals_def/.locals_imp/
+        .macros/.testclasses.abap, abapGit names; main e.g. ZCL_X.clas.abap).
         """
-        src = resolve_and_get(registry, adt, system, object_type,
-                              name, function_group)
+        if to_file:
+            if start_line is not None or end_line is not None:
+                return "Error: start_line/end_line cannot be used with to_file"
+            sys, err = _resolve(system)
+            if err:
+                return err
+            return adt.save_source(sys, object_type, name, to_file,
+                                   function_group, section)
+        if section:
+            sys, err = _resolve(system)
+            if err:
+                return err
+            src = adt.get_source_section(sys, object_type, name, section)
+        else:
+            src = resolve_and_get(registry, adt, system, object_type,
+                                  name, function_group)
         if src.startswith("Error:"):
             return src
         return slice_lines(src, start_line, end_line)
+
+    @tool("get_object_info")
+    def get_object_info(system: str, object_type: str, name: str,
+                        function_group: str | None = None,
+                        hashes: bool = False) -> str:
+        """A few lines about one object, no source: package, description,
+        active/inactive, last changed at+by, created, and per-include changes
+        for a CLAS. Use it to find an object's package or to see whether
+        someone changed it in ADT. hashes=True also reads the source and
+        shows the hash per part, comparable with the to_file sidecar."""
+        sys, err = _resolve(system)
+        if err:
+            return err
+        return adt.get_object_info(sys, object_type, name, function_group,
+                                   hashes)
 
     def _resolve(system: str):
         """Return (System, None) or (None, error_text)."""
@@ -276,17 +316,23 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         return adt.get_source_by_uri(sys, uri)
 
     @tool("get_class_method_source")
-    def get_class_method_source(system: str, class_name: str, method: str,
-                                local_class: str | None = None) -> str:
-        """Fetch one METHOD…ENDMETHOD block, also from local classes (RAP lhc_*/lsc_*).
+    def get_class_method_source(system: str, class_name: str,
+                                method: str | None = None,
+                                local_class: str | None = None,
+                                methods: list[str] | None = None) -> str:
+        """Fetch METHOD…ENDMETHOD blocks, also from local classes (RAP lhc_*/lsc_*).
 
-        method may be an interface method (if_x~run). If several classes
-        implement it, the candidates are returned: pass local_class to pick.
+        Pass method for one, or methods=["get_data","send"] for several in one
+        call. A method may be an interface method (if_x~run). If several
+        classes implement it, the candidates are returned: pass local_class.
         """
         sys, err = _resolve(system)
         if err:
             return err
-        return adt.get_class_method_source(sys, class_name, method, local_class)
+        if bool(method) == bool(methods):
+            return "Error: pass exactly one of method or methods"
+        return adt.get_class_method_source(sys, class_name, method or methods,
+                                           local_class)
 
     @tool("get_class_include")
     def get_class_include(system: str, class_name: str, include: str,
@@ -420,12 +466,26 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                                 version, source)
 
     @tool("run_unit_tests")
-    def run_unit_tests(system: str, object_type: str, name: str) -> str:
-        """Run ABAP Unit for an object; reports pass/fail per method + assertion alerts. Types CLAS/PROG/FUGR (FUGR = whole group)."""
-        sys, err = _resolve(system)
-        if err:
-            return err
-        return adt.run_unit_tests(sys, object_type, name)
+    async def run_unit_tests(system: str, object_type: str, name: str,
+                             test_class: str | None = None,
+                             method: str | None = None,
+                             timeout: int = 300) -> str:
+        """Run ABAP Unit for an object; reports pass/fail per method + assertion alerts. Types CLAS/PROG/FUGR (FUGR = whole group).
+
+        CLAS only: test_class="ltc_job_logic" and/or method="t26_*" run part
+        of the tests (names, * ? patterns, or comma lists). timeout in
+        seconds (default 300, max 3600).
+        """
+        def work():
+            sys, err = _resolve(system)
+            if err:
+                return err
+            return adt.run_unit_tests(sys, object_type, name, test_class,
+                                      method, timeout)
+        # A run can take minutes; on the event loop it would block every
+        # other tool call until it ends.
+        return await anyio.to_thread.run_sync(
+            lambda: keeper.call(system, work))
 
     @tool("data_preview")
     def data_preview(system: str, query: str, max_rows: int = 100) -> str:
@@ -434,6 +494,33 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         if err:
             return err
         return adt.data_preview(sys, query, max_rows)
+
+    @tool("data_preview_batch")
+    async def data_preview_batch(system: str, out_dir: str | None = None,
+                                 file: str | None = None,
+                                 queries: list[dict] | None = None,
+                                 output: str = "table",
+                                 overwrite: bool = False,
+                                 stop_on_error: bool = False) -> str:
+        """Run many data previews in one call (read-only); results go to evidence files, the reply is a short summary.
+
+        Pass queries inline or file = absolute path of {"queries": [...]}.
+        Each query: id, sql (SELECT or entity name, one table/CDS),
+        max_rows (default 5), out (file path inside out_dir; written as
+        sap-evidence .txt), return_rows (rows shown in the reply, default 0).
+        out_dir = absolute folder, needed when a query has out. overwrite=False
+        refuses an existing out file. output: table | json | both. Max 200
+        queries; they run in parallel unless stop_on_error.
+        """
+        def work():
+            sys, err = _resolve(system)
+            if err:
+                return err
+            return _data_preview_batch(adt, sys, file, out_dir, queries,
+                                       output, overwrite, stop_on_error)
+        # Up to 200 SAP reads: keep them off the event loop.
+        return await anyio.to_thread.run_sync(
+            lambda: keeper.call(system, work))
 
     @tool("trace_start")
     def trace_start(system: str, process_type: str = "http",
@@ -586,6 +673,43 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         return adt.create_object(sys, object_type, name, package, description,
                                  source, transport, service_definition,
                                  binding_version)
+
+    @tool("push_local")
+    def push_local(system: str, dir: str, mode: str,
+                   phase: int | None = None,
+                   objects: list[str] | None = None,
+                   transport: str | None = None,
+                   max_errors: int = 10, output: str = "both") -> str:
+        """Push a local case folder to SAP (dir = absolute path holding manifest.json).
+
+        mode: sync = create missing objects, write changed files INACTIVE, check.
+        Refuses (per object, nothing written) an existing object with
+        action=create that this case did not create, a part changed on SAP
+        since its baseline (sap_changed), and an existing object without a
+        baseline (run status first). RESULT_JSON has written_roles;
+        check = check local files of objects already on SAP, write nothing;
+        activate = activate the scope in one call, refused unless the last sync
+        checked clean and nothing changed since, and refused when a class has
+        inactive changes in parts not in the manifest (purpose "ut": in any
+        part but testclasses, except friend declarations);
+        status = per file: same / local_changed / sap_changed / both_changed /
+        differs / missing, plus extra_on_sap for a class include that has
+        code on SAP but is not in the manifest; also active state, package,
+        last change. Writes nothing to SAP; records the SAP baseline of files
+        that have none (never moves one). phase and objects may both be left
+        out (= all objects);
+        accept_sap = take SAP's current source as the new baseline of the
+        named objects (objects only, never a phase) so the next sync may
+        overwrite; use only after the user agreed.
+        output: both (default) | table | json (only the RESULT_JSON line).
+        Pass exactly one of phase or objects ["TYPE:NAME"] for the other
+        modes. Never prints source; last line is RESULT_JSON.
+        """
+        sys, err = _resolve(system)
+        if err:
+            return err
+        return _push_local(adt, sys, dir, mode, phase, objects, transport,
+                           max_errors, output)
 
     @tool("clone_package")
     def clone_package(system: str, source_package: str, target_package: str,

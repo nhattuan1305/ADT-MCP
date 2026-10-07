@@ -1,7 +1,12 @@
 """HTTP client to fetch ABAP source from SAP ADT."""
 import base64
+import datetime as _dt
+import hashlib
 import html
+import json
+import os
 import re
+import threading
 import fnmatch
 import difflib
 import xml.etree.ElementTree as ET
@@ -117,6 +122,13 @@ def object_root_path(object_type: str, name: str,
     ).rsplit("/source/main", 1)[0]
 
 
+def artifact_uri(root_path: str, role: str) -> str:
+    """Source URI of one role of an object: "main" or a class include."""
+    if role == "main":
+        return f"{root_path}/source/main"
+    return f"{root_path}/includes/{role}"
+
+
 def parse_lock_result(data: bytes) -> tuple[str, str]:
     """Return (lock_handle, modification_support) from a LOCK response."""
     if not data:
@@ -197,6 +209,7 @@ def parse_activation_messages(data: bytes) -> list[dict]:
             "text": text,
             "line": line,
             "obj": a.get("objDescr", ""),
+            "href": a.get("href", ""),
         })
     return out
 
@@ -255,16 +268,64 @@ def parse_check_run(data: bytes) -> list[dict]:
             continue
         a = {_localname(k): v for k, v in el.attrib.items()}
         uri = a.get("uri", "")
-        line = ""
-        m = re.search(r"start=(\d+)", uri)
+        line, column = "", ""
+        m = re.search(r"start=(\d+)(?:,(\d+))?", uri)
         if m:
-            line = m.group(1)
+            line, column = m.group(1), m.group(2) or ""
         out.append({
             "type": (a.get("type") or "").upper(),
             "text": a.get("shortText") or (el.text or "").strip(),
             "uri": uri,
             "line": line,
+            "column": column,
         })
+    return out
+
+
+def check_run_not_processed(data: bytes) -> list[str]:
+    """statusText of every check report SAP did not process.
+
+    A check-run for an object that does not exist answers 200 with
+    status="notProcessed" and no messages; read as a list of messages that
+    is a false "no errors".
+    """
+    if not data:
+        return []
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return []
+    out = []
+    for el in root.iter():
+        if _localname(el.tag) != "checkReport":
+            continue
+        a = {_localname(k): v for k, v in el.attrib.items()}
+        if a.get("status") == "notProcessed":
+            out.append(a.get("statusText") or "check report not processed")
+    return out
+
+
+def parse_inactive_objects(data: bytes) -> set[str]:
+    """Object URIs (lowercase) listed by /activation/inactiveobjects.
+
+    Transport entries carry a ref too; only refs under <object> are objects.
+    """
+    if not data:
+        return set()
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return set()
+    out = set()
+    for obj in root.iter():
+        if _localname(obj.tag) != "object":
+            continue
+        for ref in obj:
+            if _localname(ref.tag) != "ref":
+                continue
+            a = {_localname(k): v for k, v in ref.attrib.items()}
+            if a.get("uri"):
+                out.add(a["uri"].lower())
     return out
 
 
@@ -758,6 +819,204 @@ def slice_lines(text: str, start: int | None, end: int | None) -> str:
     return "\n".join(lines[(start or 1) - 1:end])
 
 
+def format_outline(parts: list[tuple[str, str]]) -> list[str]:
+    """Outline lines for (part, source) pairs; parts without CLASS blocks
+    are left out."""
+    out = []
+    for part, src in parts:
+        blocks = outline_source(src)
+        if not blocks:
+            continue
+        out.append(f"{part} ({len(src.splitlines())} lines)")
+        for b in blocks:
+            out.append(f"  {b['name']} {b['kind']} {b['start']}-{b['end']}")
+            out += [f"    {m} {s}-{e}" for m, s, e in b["methods"]]
+    return out
+
+
+def _code_part(line: str) -> str:
+    """A source line without its trailing " comment (quotes in literals and
+    string templates are kept)."""
+    quote = None
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'`|":
+            quote = ch
+        elif ch == '"':
+            return line[:i].rstrip()
+    return line.rstrip()
+
+
+def strip_abap_comments(source: str) -> str:
+    """ABAP source without comments (* lines, " lines and trailing "
+    comments, ABAP Doc included) and without blank lines."""
+    out = []
+    for line in source.splitlines():
+        if line.startswith("*"):
+            continue
+        code = _code_part(line)
+        if code.strip():
+            out.append(code)
+    return "\n".join(out)
+
+
+_PUBLIC_SECTION = re.compile(r"^\s*PUBLIC\s+SECTION\s*\.", re.IGNORECASE)
+_OTHER_SECTION = re.compile(r"^\s*(PROTECTED|PRIVATE)\s+SECTION\s*\.",
+                            re.IGNORECASE)
+
+
+def public_section(source: str) -> str:
+    """The global class header and its PUBLIC SECTION, without comments.
+
+    Protected/private sections and the implementation are left out.
+    """
+    lines = strip_abap_comments(source).splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if not _CLASS_KW.match(line):
+            continue
+        stmt, j = [], i
+        while j < len(lines):
+            stmt.append(lines[j])
+            if "." in lines[j]:
+                break
+            j += 1
+        text = " ".join(stmt)
+        m = _CLASS_START.match(text)
+        if (m and m.group(2).upper() == "DEFINITION"
+                and not _CLASS_NO_BODY.search(text)):
+            start = i
+            break
+    if start is None:
+        return "Error: no CLASS ... DEFINITION found in the source"
+    out = []
+    in_public = False
+    for line in lines[start:]:
+        if _CLASS_END.match(line) or (in_public and _OTHER_SECTION.match(line)):
+            break
+        if _PUBLIC_SECTION.match(line):
+            in_public = True
+        elif not in_public and _OTHER_SECTION.match(line):
+            break
+        out.append(line)
+    out.append("ENDCLASS.")
+    return "\n".join(out)
+
+
+# File name suffix of each class part, as abapGit and the RAP case folders
+# name them. The main source is written to the path the caller gives.
+INCLUDE_FILE_SUFFIX = {
+    "definitions": ".locals_def.abap",
+    "implementations": ".locals_imp.abap",
+    "macros": ".macros.abap",
+    "testclasses": ".testclasses.abap",
+}
+
+
+def include_file_path(main_path: str, role: str) -> str:
+    """Path of a class include file next to the class main file."""
+    for suffix in (".clas.abap", ".abap"):
+        if main_path.lower().endswith(suffix):
+            return main_path[:-len(suffix)] + INCLUDE_FILE_SUFFIX[role]
+    return main_path + INCLUDE_FILE_SUFFIX[role]
+
+
+def normalize_source(text: str) -> str:
+    """Compare sources the way SAP stores them: LF, no trailing blanks."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return "\n".join(line.rstrip() for line in lines).strip("\n")
+
+
+def source_hash(text: str) -> str:
+    """Short hash of a normalized source. push_local's state and the
+    to_file sidecar use the same one, so they can be compared."""
+    return hashlib.sha256(
+        normalize_source(text).encode("utf-8")).hexdigest()[:16]
+
+
+def _is_link(path: str) -> bool:
+    isjunction = getattr(os.path, "isjunction", None)
+    return os.path.islink(path) or bool(isjunction and isjunction(path))
+
+
+def check_real_path(path: str) -> str | None:
+    """None if writing to path writes exactly there, else an error.
+
+    The nearest existing folder must be its own real path (no symlink or
+    junction on the way) and an existing target must not be a link. Then a
+    path checked by a hook is the path that gets written.
+    """
+    p = os.path.abspath(path)
+    if os.path.lexists(p) and _is_link(p):
+        return f"Error: {path} is a symlink or junction; refusing to write"
+    folder = os.path.dirname(p)
+    while not os.path.exists(folder):
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            break
+        folder = parent
+    real = os.path.realpath(folder)
+    if os.path.normcase(real) != os.path.normcase(folder):
+        return (f"Error: {path} goes through a symlink or junction "
+                f"({folder} is really {real}); refusing to write")
+    return None
+
+
+def write_text_file(path: str, text: str) -> None:
+    """Write text as UTF-8 without newline translation."""
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+
+
+def local_time(iso: str) -> str:
+    """'2026-10-02T03:24:37Z' -> '2026-10-02 10:24:37 +07:00' (local)."""
+    if not iso:
+        return ""
+    try:
+        t = _dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return iso
+    lt = t.astimezone()
+    z = lt.strftime("%z")
+    return lt.strftime("%Y-%m-%d %H:%M:%S ") + z[:3] + ":" + z[3:]
+
+
+def parse_object_info(data: bytes) -> dict:
+    """Object metadata (root GET) -> name, type, description, package,
+    version, changed/created at+by, responsible, and class includes."""
+    root = ET.fromstring(data)
+    a = {_localname(k): v for k, v in root.attrib.items()}
+    info = {
+        "name": a.get("name", ""), "type": a.get("type", ""),
+        "description": a.get("description", ""),
+        "version": a.get("version", ""),
+        "changed_at": a.get("changedAt", ""),
+        "changed_by": a.get("changedBy", ""),
+        "created_at": a.get("createdAt", ""),
+        "created_by": a.get("createdBy", ""),
+        "responsible": a.get("responsible", ""),
+        "package": "", "includes": [],
+    }
+    for el in root.iter():
+        ln = _localname(el.tag)
+        ea = {_localname(k): v for k, v in el.attrib.items()}
+        if ln == "packageRef" and not info["package"] and ea.get("name"):
+            info["package"] = ea["name"].upper()
+        elif ln == "include" and ea.get("includeType"):
+            info["includes"].append({
+                "role": ea["includeType"],
+                "version": ea.get("version", ""),
+                "changed_at": ea.get("changedAt", ""),
+                "changed_by": ea.get("changedBy", ""),
+            })
+    return info
+
+
 def parse_revision_feed(data: bytes) -> list[dict]:
     """Parse an ADT revisions atom feed into version dicts."""
     if not data:
@@ -1174,7 +1433,8 @@ def build_creation_body(object_type: str, name: str, package: str,
                  if resp and "@" not in resp and len(resp) <= 12 else "")
     head = (f'<?xml version="1.0" encoding="UTF-8"?>\n'
             f'<{root} {ns} xmlns:adtcore="http://www.sap.com/adt/core" '
-            f'adtcore:description="{description}" adtcore:name="{name}" '
+            f'adtcore:description="{html.escape(description or "", quote=True)}" '
+            f'adtcore:name="{name}" '
             f'adtcore:type="{adt_type}" adtcore:language="{lang}" '
             f'adtcore:masterLanguage="{lang}" '
             f'adtcore:abapLanguageVersion="{alv}"'
@@ -1205,6 +1465,11 @@ class ADTClient:
         # asks for a fresh token (x-csrf-token: Required).
         self._csrf_cache: dict[str, str] = {}
         self._cookie_seed_fingerprints: dict[str, tuple[tuple[str, str], ...]] = {}
+        # Write sequences running per host. LOCK opens a stateful SAP session
+        # (sap-contextid cookie); it is dropped from the shared jar once no
+        # write needs it, so later reads go back to a stateless session.
+        self._stateful_active: dict[str, int] = {}
+        self._stateful_lock = threading.Lock()
 
     @staticmethod
     def _csrf_key(system: System) -> str:
@@ -1251,11 +1516,49 @@ class ADTClient:
                                         system.password or "")}
 
     def _get(self, system: System, url: str, accept: str):
-        """Low-level GET with auth + accept. Returns httpx.Response or raises."""
+        """Low-level GET with auth + accept. Returns httpx.Response or raises.
+
+        A 400/404 sent with a leftover sap-contextid is retried once without
+        it: a dead stateful session answers every read that way.
+        """
         kwargs = self._auth_kwargs(system)
         headers = kwargs.pop("headers", {})
         headers["Accept"] = accept
-        return self._client.get(url, headers=headers, **kwargs)
+        resp = self._client.get(url, headers=headers, **kwargs)
+        if resp.status_code in (400, 404) and self._drop_stale_context(system):
+            resp = self._client.get(url, headers=headers, **kwargs)
+        return resp
+
+    def _stateful_begin(self, system: System) -> None:
+        key = self._csrf_key(system)
+        with self._stateful_lock:
+            self._stateful_active[key] = self._stateful_active.get(key, 0) + 1
+
+    def _stateful_end(self, system: System) -> None:
+        key = self._csrf_key(system)
+        with self._stateful_lock:
+            left = self._stateful_active.get(key, 1) - 1
+            if left > 0:
+                self._stateful_active[key] = left
+                return
+            self._stateful_active.pop(key, None)
+            self._drop_context_cookie(system)
+
+    def _drop_stale_context(self, system: System) -> bool:
+        """Drop sap-contextid unless a write on this host still uses it."""
+        with self._stateful_lock:
+            if self._stateful_active.get(self._csrf_key(system)):
+                return False
+            return self._drop_context_cookie(system)
+
+    def _drop_context_cookie(self, system: System) -> bool:
+        host = urlsplit(base_url(system.url)).hostname or ""
+        jar = self._client.cookies.jar
+        stale = [c for c in jar if c.name.lower() == "sap-contextid"
+                 and c.domain.lstrip(".") == host]
+        for c in stale:
+            jar.clear(c.domain, c.path, c.name)
+        return bool(stale)
 
     def _csrf_token(self, system: System, force: bool = False) -> str:
         """Return a CSRF token for the session, cached per host.
@@ -1289,7 +1592,8 @@ class ADTClient:
         return "csrf token validation failed" in resp.text.lower()
 
     def _post_once(self, system: System, url: str, accept: str, token: str,
-                   body: bytes | None, content_type: str | None):
+                   body: bytes | None, content_type: str | None,
+                   timeout: float | None = None):
         kwargs = self._auth_kwargs(system)
         headers = kwargs.pop("headers", {})
         headers["Accept"] = accept
@@ -1299,21 +1603,25 @@ class ADTClient:
             headers["X-CSRF-Token"] = token
         if body is not None:
             kwargs["content"] = body
+        if timeout is not None:
+            kwargs["timeout"] = timeout
         return self._client.post(url, headers=headers, **kwargs)
 
     def _post(self, system: System, url: str, accept: str,
-              body: bytes | None = None, content_type: str | None = None):
+              body: bytes | None = None, content_type: str | None = None,
+              timeout: float | None = None):
         """Low-level POST with auth + accept + cached CSRF token.
 
         On a 403 that asks for a fresh token, the cache is invalidated and the
-        POST is retried once with a newly fetched token.
+        POST is retried once with a newly fetched token. timeout overrides the
+        client's default for this request only.
         """
         resp = self._post_once(system, url, accept, self._csrf_token(system),
-                               body, content_type)
+                               body, content_type, timeout)
         if self._csrf_rejected(resp):
             resp = self._post_once(system, url, accept,
                                    self._csrf_token(system, force=True),
-                                   body, content_type)
+                                   body, content_type, timeout)
         return resp
 
     def _fetch_source(self, system: System, url: str, label: str,
@@ -1346,6 +1654,150 @@ class ADTClient:
         except ValueError as e:
             return f"Error: {e}"
         return self._fetch_source(system, url, f"{object_type} {name}")
+
+    def get_source_section(self, system: System, object_type: str,
+                           name: str, section: str) -> str:
+        """section="public": a CLAS's header + PUBLIC SECTION, or a whole
+        INTF, without comments. For reading signatures only."""
+        if (section or "").lower() != "public":
+            return f"Error: invalid section {section!r}; valid: public"
+        ot = object_type.upper()
+        if ot not in ("CLAS", "INTF"):
+            return "Error: section='public' works for CLAS and INTF only"
+        src = self.get_source(system, ot, name)
+        if src.startswith("Error:"):
+            return src
+        return public_section(src) if ot == "CLAS" else strip_abap_comments(src)
+
+    def save_source(self, system: System, object_type: str, name: str,
+                    to_file: str, function_group: str | None = None,
+                    section: str | None = None) -> str:
+        """Write source to a local file and return only the file list and an
+        outline. A CLAS also gets one file per non-empty local include, named
+        like abapGit (.locals_imp.abap, .testclasses.abap, ...).
+
+        A sidecar <to_file>.json records system, object, time, and per file
+        the SAP hash (source_hash) and change time. A file named in the old
+        sidecar that this download does not produce (an include that became
+        empty) is deleted; other files are never deleted.
+        """
+        path = to_file or ""
+        if not os.path.isabs(path):
+            return f"Error: to_file must be an absolute path, got {to_file!r}"
+        path = os.path.abspath(path)
+        if os.path.isdir(path):
+            return f"Error: to_file is a folder, give a file path: {to_file}"
+        ot = object_type.upper()
+        # (role, text to write, SAP source it came from)
+        if ot == "CLAS" and not section:
+            got = self._class_parts(system, name)
+            if isinstance(got, str):
+                return got
+            parts = [(p, s, s) for p, s in got]
+        else:
+            if section and (section.lower() != "public"
+                            or ot not in ("CLAS", "INTF")):
+                return self.get_source_section(system, ot, name, section)
+            full = self.get_source(system, ot, name, function_group)
+            if full.startswith("Error:"):
+                return full
+            text = full
+            if section:
+                text = (public_section(full) if ot == "CLAS"
+                        else strip_abap_comments(full))
+                if text.startswith("Error:"):
+                    return text
+            parts = [("main", text, full)]
+        folder = os.path.dirname(path)
+        sidecar = path + ".json"
+        targets = {role: path if role == "main" else include_file_path(path, role)
+                   for role, _, _ in parts}
+        for t in [*targets.values(), sidecar]:
+            err = check_real_path(t)
+            if err:
+                return err
+        old_names = self._sidecar_files(sidecar, system, ot, name)
+        kind, info = self.object_info(system, ot, name, function_group)
+        info = info if kind == "exists" else {}
+        changed = {i["role"]: i["changed_at"] for i in info.get("includes", [])}
+        written, skipped, entries = [], [], []
+        target = path
+        try:
+            for role, text, sap in parts:
+                target = targets[role]
+                if role != "main" and not strip_abap_comments(text).strip():
+                    skipped.append((role, target))
+                    continue
+                write_text_file(target, text)
+                written.append((target, text))
+                entries.append({
+                    "role": role, "file": os.path.basename(target),
+                    "sap_hash": source_hash(sap),
+                    "changed_at": changed.get(role) or info.get("changed_at", ""),
+                    "lines": len(text.splitlines())})
+            mine = {os.path.normcase(os.path.basename(p)) for p, _ in written}
+            removed, stale = [], []
+            named = {os.path.normcase(os.path.basename(t)): t
+                     for _, t in skipped}
+            # Files of the old sidecar this download no longer produces
+            # (mostly an include that became empty) go; others stay.
+            for base in sorted(old_names - mine):
+                t = named.get(base) or os.path.join(folder, base)
+                if os.path.isfile(t) and not _is_link(t):
+                    removed.append(t)
+            stale = [t for base, t in named.items()
+                     if base not in old_names and os.path.exists(t)]
+            for t in removed:
+                os.remove(t)
+            target = sidecar
+            write_text_file(sidecar, json.dumps({
+                "system": system.name, "object_type": ot,
+                "name": name.upper(), "section": section or None,
+                "saved_at": _dt.datetime.now().astimezone().isoformat(
+                    timespec="seconds"),
+                "files": entries}, ensure_ascii=False, indent=1) + "\n")
+        except OSError as e:
+            return f"Error: cannot write {target}: {e}"
+        label = f"{ot} {name.upper()}" + (f" ({section} section)" if section else "")
+        lines = [f"saved {label} to {len(written)} file(s):"]
+        lines += [f"  {p} ({len(s.splitlines())} lines)" for p, s in written]
+        lines.append(f"  sidecar: {sidecar}")
+        if skipped:
+            lines.append("  empty on SAP, not written: "
+                         + ", ".join(r for r, _ in skipped))
+        if removed:
+            lines.append("  removed (listed in the old sidecar): "
+                         + ", ".join(removed))
+        if stale:
+            lines.append("  WARNING: older file(s) left as they were (not in "
+                         "an old sidecar): " + ", ".join(stale))
+        outline = format_outline([(os.path.basename(p), s) for p, s in written])
+        if outline:
+            lines.append("outline:")
+            lines += outline
+        return "\n".join(lines)
+
+    @staticmethod
+    def _sidecar_files(sidecar: str, system: System, ot: str,
+                       name: str) -> set[str]:
+        """normcase'd file names listed in an existing sidecar of the same
+        system and object; empty when there is none or it is unreadable."""
+        try:
+            with open(sidecar, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return set()
+        if (str(data.get("system", "")).upper() != system.name.upper()
+                or str(data.get("object_type", "")).upper() != ot
+                or str(data.get("name", "")).upper() != name.upper()):
+            return set()
+        out = set()
+        for e in data.get("files") or []:
+            base = str((e or {}).get("file") or "")
+            # Names only: a sidecar never makes us delete outside the folder.
+            if base and os.path.basename(base) == base and base not in (".", ".."):
+                out.add(os.path.normcase(base))
+        return out
 
     def get_message_class(self, system: System, path: str) -> str:
         """Message class texts. MSAG has no /source/main; ADT serves it as XML."""
@@ -1458,29 +1910,32 @@ class ADTClient:
         parts = self._class_parts(system, class_name)
         if isinstance(parts, str):
             return parts
-        out = []
-        for part, src in parts:
-            blocks = outline_source(src)
-            if not blocks:
-                continue
-            out.append(f"{part} ({len(src.splitlines())} lines)")
-            for b in blocks:
-                out.append(f"  {b['name']} {b['kind']} {b['start']}-{b['end']}")
-                out += [f"    {m} {s}-{e}" for m, s, e in b["methods"]]
+        out = format_outline(parts)
         return "\n".join(out) if out else f"(no CLASS blocks in {class_name})"
 
     def get_class_method_source(self, system: System, class_name: str,
-                                method: str,
+                                method: str | list[str],
                                 local_class: str | None = None) -> str:
         """METHOD…ENDMETHOD block, searched in main and the local includes.
 
         Starts with a header line '* class=>method  part:start-end'. When the
         method exists in several classes, returns the candidates instead;
-        pass local_class to pick one.
+        pass local_class to pick one. A list of methods is read from one
+        fetch of the class; the blocks are separated by a blank line and a
+        method that is not found shows its error in its place.
         """
         parts = self._class_parts(system, class_name)
         if isinstance(parts, str):
             return parts
+        if isinstance(method, str):
+            return self._method_block(parts, class_name, method, local_class)
+        return "\n\n".join(
+            self._method_block(parts, class_name, m, local_class)
+            for m in method)
+
+    @staticmethod
+    def _method_block(parts: list[tuple[str, str]], class_name: str,
+                      method: str, local_class: str | None) -> str:
         want, owner = method.lower(), (local_class or "").lower()
         hits = []
         for part, src in parts:
@@ -1779,8 +2234,37 @@ class ADTClient:
                         source: str) -> list[dict] | str:
         """POST one check-run with `source` as the artifact; return the
         parsed messages, or an error string."""
-        artifact_uri = f"{root_path}/source/main"
-        encoded = base64.b64encode(source.encode("utf-8")).decode("ascii")
+        return self._check_run(system, root_path, version,
+                               [(f"{root_path}/source/main", source)])
+
+    def check_artifacts(self, system: System, object_type: str, name: str,
+                        sources: dict[str, str],
+                        version: str = "inactive") -> list[dict] | str:
+        """Check-run the given sources of one object in a single request.
+
+        sources maps a role to its text: "main" for /source/main, or a class
+        include name (definitions, implementations, macros, testclasses).
+        SAP checks the supplied content, stored includes fill the rest.
+        """
+        try:
+            root_path = object_root_path(object_type, name)
+        except ValueError as e:
+            return f"Error: {e}"
+        return self._check_run(system, root_path, version,
+                               [(artifact_uri(root_path, role), text)
+                                for role, text in sources.items()])
+
+    def _check_run(self, system: System, root_path: str, version: str,
+                   artifacts: list[tuple[str, str]]) -> list[dict] | str:
+        parts = []
+        for uri, text in artifacts:
+            encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            parts.append(
+                f'<chkrun:artifact '
+                f'chkrun:contentType="text/plain; charset=utf-8" '
+                f'chkrun:uri="{uri}">'
+                f'<chkrun:content>{encoded}</chkrun:content>'
+                f'</chkrun:artifact>')
         body = (
             f'<?xml version="1.0" encoding="UTF-8"?>'
             f'<chkrun:checkObjectList '
@@ -1788,13 +2272,7 @@ class ADTClient:
             f'xmlns:adtcore="http://www.sap.com/adt/core">'
             f'<chkrun:checkObject adtcore:uri="{root_path}" '
             f'chkrun:version="{version}">'
-            f'<chkrun:artifacts>'
-            f'<chkrun:artifact '
-            f'chkrun:contentType="text/plain; charset=utf-8" '
-            f'chkrun:uri="{artifact_uri}">'
-            f'<chkrun:content>{encoded}</chkrun:content>'
-            f'</chkrun:artifact>'
-            f'</chkrun:artifacts>'
+            f'<chkrun:artifacts>{"".join(parts)}</chkrun:artifacts>'
             f'</chkrun:checkObject>'
             f'</chkrun:checkObjectList>').encode("utf-8")
         url = (f"{base_url(system.url)}/sap/bc/adt/checkruns"
@@ -1810,7 +2288,147 @@ class ADTClient:
         if is_login_page(resp):
             return (f"Error: session expired for system {system.name!r} "
                     f"— refresh cookies and retry")
+        skipped = check_run_not_processed(resp.content)
+        if skipped:
+            return ("Error: SAP did not run the check: " + "; ".join(skipped)
+                    + " (a check-run needs the object to exist on SAP)")
         return parse_check_run(resp.content)
+
+    def object_status(self, system: System, object_type: str,
+                      name: str) -> tuple[str, str]:
+        """("exists", package), ("missing", "") or ("error", message).
+
+        Unlike object_package, a failed request is never read as "missing".
+        """
+        kind, info = self.object_info(system, object_type, name)
+        if kind == "exists":
+            return kind, info["package"]
+        return kind, info if kind == "error" else ""
+
+    def object_info(self, system: System, object_type: str, name: str,
+                    function_group: str | None = None) -> tuple[str, object]:
+        """("exists", parse_object_info dict), ("missing", {}) or
+        ("error", message). One GET of the object's metadata."""
+        try:
+            url = self.object_root_url(system, object_type, name,
+                                       function_group)
+        except ValueError as e:
+            return "error", f"Error: {e}"
+        try:
+            resp = self._get(system, url, "*/*")
+        except httpx.HTTPError as e:
+            return "error", f"Error: request failed: {e}"
+        if resp.status_code == 404:
+            return "missing", {}
+        if resp.status_code in (401, 403):
+            return "error", (f"Error: auth failed (HTTP {resp.status_code}) "
+                             f"— cookie expired for system {system.name!r}")
+        if resp.status_code != 200:
+            return "error", (f"Error: HTTP {resp.status_code} reading "
+                             f"{object_type.upper()} {name.upper()}")
+        if is_login_page(resp):
+            return "error", (f"Error: session expired for system "
+                             f"{system.name!r} — refresh cookies and retry")
+        try:
+            return "exists", parse_object_info(resp.content)
+        except ET.ParseError:
+            return "error", (f"Error: unreadable metadata for "
+                             f"{object_type.upper()} {name.upper()}")
+
+    @staticmethod
+    def is_inactive(info: dict, root_path: str, inactive) -> bool:
+        """True if the object has a version waiting for activation: its
+        metadata says so, or it (or one of its includes) is in the inactive
+        list. inactive is the inactive_objects set, or a str on failure."""
+        if info.get("version") == "inactive" or any(
+                i.get("version") == "inactive" for i in info.get("includes", [])):
+            return True
+        if not isinstance(inactive, set):
+            return False
+        root = root_path.lower()
+        return any(u == root or u.startswith(root + "/")
+                   or u.startswith(root + "#") for u in inactive)
+
+    def get_object_info(self, system: System, object_type: str, name: str,
+                        function_group: str | None = None,
+                        hashes: bool = False) -> str:
+        """A few lines about one object: package, description, active state,
+        last change and creation, and per-include changes for a class.
+        hashes=True also reads the source and adds source_hash per part, the
+        same hash as the to_file sidecar."""
+        ot = OBJECT_TYPE_ALIASES.get(object_type.upper(), object_type.upper())
+        kind, info = self.object_info(system, ot, name, function_group)
+        if kind == "error":
+            return info
+        if kind == "missing":
+            return f"Error: object not found ({ot} {name.upper()})"
+        sums: dict[str, str] = {}
+        if hashes:
+            if ot == "CLAS":
+                parts = self._class_parts(system, name)
+                if isinstance(parts, str):
+                    return parts
+                sums = {p: source_hash(s) for p, s in parts}
+            else:
+                src = self.get_source(system, ot, name, function_group)
+                if src.startswith("Error:"):
+                    return src
+                sums = {"main": source_hash(src)}
+        inactive = self.inactive_objects(system)
+        root_path = object_root_path(ot, name, function_group)
+        state = ("inactive (a version is waiting for activation)"
+                 if self.is_inactive(info, root_path, inactive) else "active")
+        if not isinstance(inactive, set):
+            state += "  (inactive list unavailable; from metadata only)"
+        desc = f"  {info['description']}" if info["description"] else ""
+        lines = [f"{ot} {info['name'] or name.upper()}{desc}",
+                 f"package:  {info['package'] or '(none)'}",
+                 f"status:   {state}",
+                 f"changed:  {local_time(info['changed_at'])} by "
+                 f"{info['changed_by'] or '?'}",
+                 f"created:  {local_time(info['created_at'])[:10]} by "
+                 f"{info['created_by'] or '?'}"]
+        if info["responsible"] and info["responsible"] != info["created_by"]:
+            lines.append(f"owner:    {info['responsible']}")
+        if info["includes"]:
+            lines.append("includes:")
+            lines += [f"  {i['role']:<16}{local_time(i['changed_at'])} by "
+                      f"{i['changed_by'] or '?'}"
+                      + (f"  hash={sums[i['role']]}" if i["role"] in sums
+                         else "")
+                      + ("  INACTIVE" if i["version"] == "inactive" else "")
+                      for i in info["includes"]]
+        elif sums:
+            lines.append(f"hash:     {sums['main']}")
+        return "\n".join(lines)
+
+    def read_source(self, system: System, object_type: str, name: str,
+                    role: str = "main", version: str = "inactive") -> str:
+        """Source of one role ("main" or a class include); version=inactive
+        returns the inactive version when there is one, else the active one."""
+        try:
+            root_path = object_root_path(object_type, name)
+        except ValueError as e:
+            return f"Error: {e}"
+        url = (f"{base_url(system.url)}{artifact_uri(root_path, role)}"
+               f"?sap-client={system.client}&version={version}")
+        return self._fetch_source(system, url,
+                                  f"{object_type.upper()} {name.upper()} {role}")
+
+    def inactive_objects(self, system: System) -> set[str] | str:
+        """Lowercase URIs of the objects that are inactive on the system."""
+        url = f"{base_url(system.url)}/sap/bc/adt/activation/inactiveobjects"
+        try:
+            resp = self._get(system, url,
+                             "application/vnd.sap.adt.inactivectsobjects.v1+xml")
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        if resp.status_code != 200:
+            return f"Error: HTTP {resp.status_code} listing inactive objects"
+        if is_login_page(resp):
+            return (f"Error: session expired for system {system.name!r} "
+                    f"— refresh cookies and retry")
+        return parse_inactive_objects(resp.content)
 
     def _warnings_after_activation(self, system: System, object_type: str,
                                    name: str, function_group: str | None,
@@ -1868,17 +2486,80 @@ class ADTClient:
         "FUGR": "/sap/bc/adt/functions/groups/{name}",
     }
 
+    # Fixture methods are never test methods; a method pattern skips them.
+    AUNIT_FIXTURES = {"setup", "teardown", "class_setup", "class_teardown"}
+
+    def _aunit_targets(self, system: System, class_name: str,
+                       test_class: str | None,
+                       method: str | None) -> list[str] | str:
+        """Object references for a filtered run of a class's tests.
+
+        SAP accepts <class uri>#testclass=LTC and
+        <class uri>#testclass=LTC;testmethod=T01 directly. Patterns (* ?) and
+        a method without a test class are resolved from the testclasses
+        include first. Comma-separated lists are accepted.
+        """
+        root = f"/sap/bc/adt/oo/classes/{class_name.lower()}"
+        classes = [c.strip() for c in (test_class or "").split(",") if c.strip()]
+        methods = [m.strip() for m in (method or "").split(",") if m.strip()]
+        wild = any(ch in p for p in classes + methods for ch in "*?")
+        if classes and not wild:
+            if not methods:
+                return [f"{root}#testclass={c.upper()}" for c in classes]
+            return [f"{root}#testclass={c.upper()};testmethod={m.upper()}"
+                    for c in classes for m in methods]
+        src = self.get_class_include(system, class_name, "testclasses")
+        if src.startswith("Error:"):
+            return f"{src} (needed to resolve test_class/method)"
+        impls = [b for b in outline_source(src) if b["kind"] == "IMPLEMENTATION"]
+        found = [b for b in impls
+                 if not classes or any(fnmatch.fnmatch(b["name"].lower(),
+                                                       c.lower())
+                                       for c in classes)]
+        if not found:
+            names = ", ".join(b["name"] for b in impls) or "(none)"
+            return (f"Error: no test class matches {test_class!r} in "
+                    f"{class_name.upper()}; local classes: {names}")
+        if not methods:
+            return [f"{root}#testclass={b['name'].upper()}" for b in found]
+        refs = [f"{root}#testclass={b['name'].upper()};testmethod={m.upper()}"
+                for b in found for m, _, _ in b["methods"]
+                if m.lower() not in self.AUNIT_FIXTURES
+                and any(fnmatch.fnmatch(m.lower(), p.lower()) for p in methods)]
+        if not refs:
+            have = ", ".join(f"{b['name']}->{m}" for b in found
+                             for m, _, _ in b["methods"]
+                             if m.lower() not in self.AUNIT_FIXTURES)
+            return (f"Error: no test method matches {method!r}; "
+                    f"methods: {have or '(none)'}")
+        return refs
+
     def run_unit_tests(self, system: System, object_type: str,
-                       name: str) -> str:
+                       name: str, test_class: str | None = None,
+                       method: str | None = None,
+                       timeout: float = 300) -> str:
         """Run ABAP Unit for a class/program/function group; report pass/fail.
 
         Returns a per-method summary; failures include their assertion alerts.
+        test_class/method (CLAS only) run part of the tests; both take
+        names, * ? patterns or comma lists. timeout is in seconds.
         """
         ot = OBJECT_TYPE_ALIASES.get(object_type.upper(), object_type.upper())
         if ot not in self.AUNIT_PATHS:
             return (f"Error: cannot run unit tests for type {object_type!r}; "
                     f"valid: {', '.join(self.AUNIT_PATHS)}")
-        uri = self.AUNIT_PATHS[ot].format(name=name.upper())
+        timeout = max(10.0, min(float(timeout or 300), 3600.0))
+        filtered = bool((test_class or "").strip() or (method or "").strip())
+        if filtered and ot != "CLAS":
+            return "Error: test_class/method filters work for CLAS only"
+        if filtered:
+            refs = self._aunit_targets(system, name, test_class, method)
+            if isinstance(refs, str):
+                return refs
+        else:
+            refs = [self.AUNIT_PATHS[ot].format(name=name.upper())]
+        ref_xml = "".join(f'<adtcore:objectReference adtcore:uri="{u}"/>'
+                          for u in refs)
         body = (
             f'<?xml version="1.0" encoding="UTF-8"?>'
             f'<aunit:runConfiguration '
@@ -1897,9 +2578,7 @@ class ADTClient:
             f'</options>'
             f'<adtcore:objectSets xmlns:adtcore="http://www.sap.com/adt/core">'
             f'<objectSet kind="inclusive">'
-            f'<adtcore:objectReferences>'
-            f'<adtcore:objectReference adtcore:uri="{uri}"/>'
-            f'</adtcore:objectReferences>'
+            f'<adtcore:objectReferences>{ref_xml}</adtcore:objectReferences>'
             f'</objectSet>'
             f'</adtcore:objectSets>'
             f'</aunit:runConfiguration>').encode("utf-8")
@@ -1907,7 +2586,11 @@ class ADTClient:
         ct = "application/vnd.sap.adt.abapunit.testruns.config.v4+xml"
         accept = "application/vnd.sap.adt.abapunit.testruns.result.v2+xml"
         try:
-            resp = self._post(system, url, accept, body, ct)
+            resp = self._post(system, url, accept, body, ct, timeout=timeout)
+        except httpx.TimeoutException:
+            return (f"Error: unit test run timed out after {timeout:.0f}s "
+                    f"(SAP may still finish it) — pass a larger timeout, or "
+                    f"run fewer tests with test_class/method")
         except httpx.HTTPError as e:
             return f"Error: unit test request failed: {e}"
         if resp.status_code != 200:
@@ -1918,15 +2601,29 @@ class ADTClient:
                     f"— refresh cookies and retry")
         methods = parse_aunit_result(resp.content)
         if not methods:
-            return (f"No ABAP Unit tests found for {ot} {name.upper()}")
+            msg = f"No ABAP Unit tests found for {ot} {name.upper()}"
+            if not filtered:
+                return msg
+            src = self.get_class_include(system, name, "testclasses")
+            have = "" if src.startswith("Error:") else ", ".join(
+                f"{b['name']}->{m}"
+                for b in outline_source(src) if b["kind"] == "IMPLEMENTATION"
+                for m, _, _ in b["methods"]
+                if m.lower() not in self.AUNIT_FIXTURES)
+            return (f"{msg} for test_class={test_class or '*'} "
+                    f"method={method or '*'}; test methods: {have or '(none)'}")
 
         def failed(m: dict) -> bool:
             return any(a["severity"].lower() in ("critical", "fatal")
                        for a in m["alerts"])
 
         n_failed = sum(1 for m in methods if failed(m))
+        scope = ''
+        if filtered:
+            scope = (f" (test_class={test_class or '*'}"
+                     f" method={method or '*'})")
         lines = [f"{len(methods)} test method(s), {n_failed} failed "
-                 f"in {ot} {name.upper()}:"]
+                 f"in {ot} {name.upper()}{scope}:"]
         for m in methods:
             tag = "FAIL" if failed(m) else "ok"
             t = f" ({m['time']}s)" if m["time"] else ""
@@ -1939,13 +2636,10 @@ class ADTClient:
 
     # --- Data preview (CDS view / Open SQL) ---
 
-    def data_preview(self, system: System, query: str,
-                     max_rows: int = 100) -> str:
-        """Preview data for a CDS entity name or an Open SQL SELECT.
-
-        A bare entity name is wrapped as `SELECT * FROM <name>`. Returns a
-        text table (columns + up to max_rows rows).
-        """
+    def data_preview_rows(self, system: System, query: str,
+                          max_rows: int = 100) -> dict | str:
+        """{columns, rows, total, query} for an entity name or a SELECT, or
+        an error string. SAP's error message is taken out of its XML."""
         q = (query or "").strip()
         if not q:
             return "Error: empty query"
@@ -1960,15 +2654,30 @@ class ADTClient:
         except httpx.HTTPError as e:
             return f"Error: data preview request failed: {e}"
         if resp.status_code != 200:
-            return (f"Error: data preview failed (HTTP {resp.status_code}): "
+            _, message = parse_adt_exception(resp.content)
+            return (f"Error: {message}" if message else
+                    f"Error: data preview failed (HTTP {resp.status_code}): "
                     f"{resp.text[:300]}")
         if is_login_page(resp):
             return (f"Error: session expired for system {system.name!r} "
                     f"— refresh cookies and retry")
         res = parse_data_preview(resp.content)
+        res["query"] = q
+        return res
+
+    def data_preview(self, system: System, query: str,
+                     max_rows: int = 100) -> str:
+        """Preview data for a CDS entity name or an Open SQL SELECT.
+
+        A bare entity name is wrapped as `SELECT * FROM <name>`. Returns a
+        text table (columns + up to max_rows rows).
+        """
+        res = self.data_preview_rows(system, query, max_rows)
+        if isinstance(res, str):
+            return res
         cols, rows = res["columns"], res["rows"]
         if not cols:
-            return f"(no columns returned) query: {q}"
+            return f"(no columns returned) query: {res['query']}"
         widths = [len(c) for c in cols]
         for r in rows:
             for i, v in enumerate(r):
@@ -2717,6 +3426,31 @@ class ADTClient:
         interdependencies. refs: list of (object_type, name, function_group)."""
         if not refs:
             return "OK"
+        resp = self._post_activation(system, refs)
+        if isinstance(resp, str):
+            return resp
+        return self._activation_result(system, resp)
+
+    def activate_many_detail(self, system: System,
+                             refs: list[tuple[str, str, str | None]]
+                             ) -> list[dict] | str:
+        """Like activate_many, but return the activation messages (with href)
+        so a caller can tell which object each one belongs to."""
+        if not refs:
+            return []
+        resp = self._post_activation(system, refs)
+        if isinstance(resp, str):
+            return resp
+        if resp.status_code not in (200, 202):
+            return (f"Error: activate failed (HTTP {resp.status_code}): "
+                    f"{resp.text[:200]}")
+        if is_login_page(resp):
+            return (f"Error: session expired for system {system.name!r} "
+                    f"(got SAML login page) — refresh cookies and retry")
+        return parse_activation_messages(resp.content)
+
+    def _post_activation(self, system: System,
+                         refs: list[tuple[str, str, str | None]]):
         parts = []
         for ot, name, fg in refs:
             try:
@@ -2735,11 +3469,10 @@ class ADTClient:
         url = (f"{base_url(system.url)}/sap/bc/adt/activation"
                f"?method=activate&preauditRequested=true")
         try:
-            resp = self._post(system, url, "application/xml",
+            return self._post(system, url, "application/xml",
                               body, "application/xml")
         except httpx.HTTPError as e:
             return f"Error: activate request failed: {e}"
-        return self._activation_result(system, resp)
 
     def object_package(self, system: System, object_type: str,
                        name: str, function_group: str | None = None) -> str | None:
@@ -2844,17 +3577,22 @@ class ADTClient:
         """
         token = self._csrf_token(system)
         wk = self._write_kwargs(system)
-        handle, err = self._lock(system, root_url, token, wk)
-        if err:
-            return err
-        put_err = None
-        if create_include:
-            put_err = self._create_include(system, root_url, *create_include,
-                                           handle, transport, token, wk)
-        if not put_err:
-            put_err = self._put_source(system, source_url, source, handle,
-                                       transport, token, wk)
-        unlocked = self._unlock(system, root_url, handle, token, wk)
+        self._stateful_begin(system)
+        try:
+            handle, err = self._lock(system, root_url, token, wk)
+            if err:
+                return err
+            put_err = None
+            if create_include:
+                put_err = self._create_include(system, root_url,
+                                               *create_include, handle,
+                                               transport, token, wk)
+            if not put_err:
+                put_err = self._put_source(system, source_url, source, handle,
+                                           transport, token, wk)
+            unlocked = self._unlock(system, root_url, handle, token, wk)
+        finally:
+            self._stateful_end(system)
         if put_err and not unlocked:
             return (put_err + f" — the object may remain locked on system "
                     f"{system.name!r}; run refresh_cookies_for and retry "

@@ -90,7 +90,8 @@ Add to `.mcp.json`:
 ## Tools
 
 Read / navigate:
-- `list_systems`, `list_package`, `search_objects`
+- `list_systems`, `list_package`, `search_objects`, `get_object_info`
+  (package, active state, last change; no source)
 - `get_source`, `get_source_by_uri`, `get_class_method_source`,
   `get_class_include`, `get_object_structure`, `get_package_source`
   (`get_source` with `object_type=MSAG` returns message class texts)
@@ -98,7 +99,9 @@ Read / navigate:
   (where-used), `cds_dependencies`
 - `get_context` (object + compressed dependencies: CDS/BDEF/CLAS)
 - `get_revisions`, `get_revision_source`, `compare_source`
-- `syntax_check`, `run_unit_tests` (ABAP Unit), `data_preview` (CDS/SQL data)
+- `syntax_check`, `run_unit_tests` (ABAP Unit; filter by test class/method,
+  own timeout), `data_preview` (CDS/SQL data), `data_preview_batch` (many
+  previews in one call, results written as evidence files)
 - `trace_start`, `trace_list`, `trace_analyze` (ABAP profiler: CPU hotspots + DB accesses)
 - `list_dumps`, `get_dump` (ST22 runtime dumps: liệt kê + đọc chi tiết để phân tích lỗi)
 
@@ -106,6 +109,7 @@ Write (gated by safety, see below):
 - `update_source`, `update_class_include`, `activate`
 - `create_object` (CLAS / INTF / DDLS / DDLX / BDEF / SRVD / SRVB / TABL)
 - `clone_package` (clone toàn bộ object của một package sang package đích, thêm suffix `_VN` + sửa tham chiếu chéo trong source; dry-run mặc định)
+- `push_local` (đẩy một thư mục source local lên SAP theo phase: sync / check / activate / status, xem mục dưới)
 
 Debug (gated by `allow_debug`, see below):
 - `debug_set_breakpoint`, `debug_delete_breakpoint`, `debug_clear_breakpoints`
@@ -122,6 +126,22 @@ Do not read a large class in full. Get the outline first, then fetch only
 the part you need:
 
 ```
+get_source(system, object_type, name, to_file="C:\case\abap\ZCL_X.clas.abap")
+  → writes the source to the file and returns only file names + outline.
+    A CLAS also writes its non-empty includes next to it, named like
+    abapGit: ZCL_X.locals_def / .locals_imp / .macros / .testclasses.abap.
+    Then Grep / Read only the part you need from the file.
+    A sidecar ZCL_X.clas.abap.json records system, object, time and per
+    file the SAP hash and change time. On the next download, a file named
+    in the old sidecar that is no longer produced (an include that became
+    empty) is deleted; a file not in it is never deleted (WARNING instead).
+    The path must not go through a symlink or junction.
+
+get_source(system, "CLAS" | "INTF", name, section="public")
+  → only the public declarations (class header + PUBLIC SECTION, or the
+    whole interface), comments removed. For method signatures of a
+    standard class/interface.
+
 get_object_structure(system, class_name)
   → per part (main / local include): CLASS blocks and methods with line ranges
     implementations (421 lines)
@@ -133,6 +153,8 @@ get_object_structure(system, class_name)
 get_class_method_source(system, class_name, method, local_class?)
   → one METHOD…ENDMETHOD block, also from local classes (RAP lhc_*/lsc_*)
     * lhc_zi_mi902_01=>get_data  implementations:282-342
+get_class_method_source(system, class_name, methods=["get_data", "send"])
+  → several blocks from one fetch, separated by a blank line
 
 get_class_include(system, class_name, include, start_line?, end_line?)
 get_source(system, object_type, name, ..., start_line?, end_line?)
@@ -149,7 +171,171 @@ get_source(system, object_type, name, ..., start_line?, end_line?)
 
 Measured on HAX: `ZBP_I_MI902_01` is 16,728 characters in full (main + 4
 includes); its outline is 351 characters and one method (`get_data`) is
-1,604.
+1,604. Measured on VNEXT with `section="public"`: `IF_BALI_LOG` 8,112 →
+2,933 characters, `CL_BOTD_MOCKEMLAPI_BO_TEST_ENV` 10,295 → 495.
+
+## Object info and unit test filters
+
+```
+get_object_info(system, object_type, name)
+  CLAS ZCL_MCP_DEBUG_DEMO  ZCL_MCP_DEBUG_DEMO
+  package:  ZVNEXT_003
+  status:   active            (or: inactive (a version is waiting for activation))
+  changed:  2026-10-02 10:24:37 +07:00 by CB9980000020
+  created:  2026-08-13 by CB9980000020
+  includes: (CLAS only) change time and user per include, INACTIVE flag
+
+get_object_info(..., hashes=True)
+  → also reads the source and adds hash=<source_hash> per include (or a
+    hash: line), the same hash as the to_file sidecar and push_local.
+
+run_unit_tests(system, "CLAS", name, test_class="ltc_job_logic", method="t26_*", timeout=180)
+```
+
+- `test_class` / `method` (CLAS only) take names, `*` `?` patterns or comma
+  lists. Exact names go straight to SAP; patterns, or a method without a
+  test class, are resolved from the `testclasses` include first. `setup`,
+  `teardown`, `class_setup`, `class_teardown` never match a pattern.
+- A filter that matches nothing lists the test methods that exist.
+- `timeout` is in seconds (default 300, 10–3600). A run that times out on
+  our side may still finish on SAP.
+
+## Data preview in batches
+
+`data_preview_batch` runs up to 200 `data_preview` queries in one call
+(4 in parallel; one by one with `stop_on_error=true`). It only reads SAP;
+the only files it writes are inside `out_dir`.
+
+```
+data_preview_batch(system, out_dir?, queries=[...] | file="C:\\...\\q.json",
+                   output="table" | "json" | "both", overwrite=False,
+                   stop_on_error=False)
+
+queries: [{"id": "find-open", "sql": "SELECT ... FROM I_SalesDocumentItem WHERE ...",
+           "max_rows": 5, "return_rows": 5},           # rows shown in the reply
+          {"id": "1-1/01", "sql": "SELECT ... FROM zv907t_vn WHERE ...",
+           "out": "1-1/01.txt"}]                       # written under out_dir
+```
+
+- `sql` is a SELECT or an entity name, with the same limits as
+  `data_preview` (one table/CDS, no JOIN). `max_rows` defaults to 5.
+- `file` holds `{"queries": [...]}`. Passing `queries` inline saves the
+  agent one tool call.
+- Input is checked before any SAP call: absolute `file`/`out_dir`, unique
+  `id`, `out` inside `out_dir` (no `..`, no absolute path, no two queries
+  on one file, case-insensitive), `return_rows <= max_rows`, at most 200.
+- `overwrite=False`: a query whose `out` file exists is not run and its
+  file is kept.
+- All queries run before any file is written. An expired SAP session writes
+  nothing; the server logs in again and reruns the whole batch.
+
+Evidence file (UTF-8, LF; the format of the sap-evidence skill):
+
+```
+[data_preview] system VNEXT | 2026-10-02 12:02
+SELECT SalesDocument FROM I_SalesDocumentItem
+SALESDOCUMENT
+0000000004
+0000000005
+(2 of 209 rows)
+```
+
+- Column names are as SAP returns them: upper case.
+- Values are SAP's internal format: leading zeros kept, dates `20250422`.
+  Tabs and line breaks in a value become spaces, trailing blanks are
+  dropped, values over 200 characters are cut with `…`.
+- Last line: `(1 row)`, `(N rows)`, or `(N of M rows)` when `max_rows` cut
+  the result. A `COUNT(*)` (aggregates without GROUP BY) is always `(1 row)`.
+- A failing query with `out` still gets its file, with
+  `ERROR: <SAP message>` as line 3.
+
+## Pushing a local case folder
+
+`push_local` writes a folder of source files to SAP, one phase per call.
+The folder holds `manifest.json` and the files it names:
+
+```json
+{"case": "VI907_VN", "system": "VNEXT", "package": "ZVNEXT_003",
+ "objects": [
+  {"type": "DDLS", "name": "ZI_VI907_01_VN", "action": "create", "phase": 1,
+   "description": "...", "files": {"main": "DDLS/ZI_VI907_01_VN.ddls"}},
+  {"type": "CLAS", "name": "ZBP_I_VI907_01_VN", "action": "create", "phase": 3,
+   "files": {"main": "CLAS/ZBP_I_VI907_01_VN.main.abap",
+             "implementations": "CLAS/ZBP_I_VI907_01_VN.implementations.abap"}},
+  {"type": "SRVB", "name": "ZSB_U4_VI907_01_VN", "action": "create", "phase": 5,
+   "service_definition": "ZSD_VI907_01_VN", "binding_version": "V4", "files": {}}
+ ]}
+```
+
+- Types: TABL, DDLS, DDLX, DCLS, BDEF, SRVD, CLAS, INTF, PROG (source) and
+  SRVB (created only, no source). CLAS roles: main, definitions,
+  implementations, macros, testclasses.
+- `action: create` creates the object when it is missing; `action: edit`
+  never creates. An existing object must be in the manifest's package.
+- `purpose: "ut"` (optional) marks a unit test manifest; see `activate`.
+- Objects run in manifest order. Pass exactly one of `phase` or
+  `objects: ["TYPE:NAME", ...]` (`status` also accepts neither = all objects;
+  `accept_sap` needs `objects`).
+
+Modes:
+- `sync` — create missing objects, write each file that differs from SAP as
+  **inactive**, then check the object with the local sources. Never activates.
+  Per object it refuses, writing nothing:
+  - an existing object with `action: create` that this case did not create
+    (no `created_by_this_manifest` mark for this system, package and case in
+    the state): change the manifest to `edit`;
+  - a part whose SAP source changed since its baseline (`sap_changed`), e.g.
+    an edit in Eclipse: merge it into the local file, or, after the user
+    agrees, run `accept_sap` for that object;
+  - a part of an existing object with no baseline yet: run `status` first.
+
+  Every part is checked before any is written, so a class is never half
+  written. The state is saved right after each part is written and read
+  back. `RESULT_JSON` lists `written_roles` per object.
+- `check` — check local files of objects already on SAP; writes nothing.
+  SAP does not check an object that does not exist.
+- `activate` — activate the scope in one call. Refused, with nothing sent to
+  SAP, unless the last sync checked clean and neither the files nor the SAP
+  source changed since (e.g. an edit in Eclipse). Activating a class also
+  activates its parts the manifest did not write, so it is also refused when
+  a class part not in the manifest has an inactive version that differs from
+  the active one (comment-only differences such as SAP's template do not
+  count). With `purpose: "ut"`, a listed part other than `testclasses` may
+  only differ in friend declarations (`CLASS ltc DEFINITION DEFERRED [FOR
+  TESTING]`, `... LOCAL FRIENDS ltc`, a `FRIENDS ltc` clause); other changes
+  are listed in the refusal.
+- `status` — compare each local file with SAP's current source by hash;
+  writes nothing, prints no source. Per file: `same`, `local_changed`,
+  `sap_changed`, `both_changed` (from `.push-state.json`), `differs` (never
+  synced, so unknown which side), `missing`, and `extra_on_sap` for a class
+  include that has code on SAP but is not in the manifest (an include with
+  only SAP's template comment does not count). Per object: active or not,
+  package, last change time and user. If the object is inactive, it also
+  says whether the active version still differs. An object is `ok` only when
+  every entry is `same`; then the local files hold all of its code and can
+  be read instead of reading SAP again. `status` writes nothing to SAP, but
+  records SAP's current hash as the **baseline** of each file that has none
+  yet. It never moves an existing baseline, so an edit made on SAP after it
+  stays visible as `sap_changed`. Run it right after reading the reference
+  sources, before generating code.
+- `accept_sap` — take SAP's current source as the new baseline of the named
+  objects, so the next `sync` writes the local files over it. Writes nothing
+  to SAP. Use it only after the user agreed to overwrite.
+
+`output` (all modes): `both` (default) prints the table, `SUMMARY` and
+`RESULT_JSON`; `table` leaves out `RESULT_JSON`; `json` prints only the
+`RESULT_JSON` line.
+
+Typical flow, per phase: `sync` → fix files until clean → `activate` → next
+phase. A phase that uses objects of an earlier phase must wait until those
+are active: SAP checks against active versions ("does not exist or is not
+active").
+
+Output is one line per object plus `SUMMARY` and a one-line `RESULT_JSON`;
+errors point at the local file, e.g.
+`DDLS/ZI_ZZPL_T01.ddls:7:6 E: The column NoSuchFieldZz is unknown`.
+State is kept in `<dir>/.push-state.json`; a rerun after a failure repeats
+nothing that already landed.
 
 ## Debugging
 
