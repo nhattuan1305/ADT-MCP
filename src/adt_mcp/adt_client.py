@@ -7,6 +7,7 @@ import json
 import os
 import re
 import threading
+import time
 import fnmatch
 import difflib
 import xml.etree.ElementTree as ET
@@ -811,6 +812,26 @@ def outline_source(source: str) -> list[dict]:
     return blocks
 
 
+LARGE_SOURCE_CHARS = 20000
+
+
+def large_source_reply(object_type: str, name: str, src: str) -> str:
+    """What get_source returns instead of a source over LARGE_SOURCE_CHARS:
+    the size, the outline (CLASS blocks and methods with line ranges) and how
+    to read just a part. Without an outline (CDS, BDEF...) the first lines."""
+    n_lines = len(src.splitlines())
+    head = (f"{object_type.upper()} {name.upper()} is {len(src)} chars, "
+            f"{n_lines} lines: too large to return whole.")
+    outline = format_outline([("main", src)])
+    if outline:
+        body = "Outline (line ranges):\n" + "\n".join(outline)
+    else:
+        body = "First 60 lines:\n" + "\n".join(src.splitlines()[:60])
+    return (f"{head}\n{body}\nRead a part: get_class_method_source for "
+            f"methods, or get_source with start_line/end_line. Whole source: "
+            f"full=true (costly), or to_file=<absolute path> then Grep/Read.")
+
+
 def slice_lines(text: str, start: int | None, end: int | None) -> str:
     """Lines start..end of text, 1-based and inclusive; None means open."""
     if start is None and end is None:
@@ -847,6 +868,67 @@ def _code_part(line: str) -> str:
         elif ch == '"':
             return line[:i].rstrip()
     return line.rstrip()
+
+
+_SESSION_ERR = re.compile(r"session expired|cookie expired", re.IGNORECASE)
+
+
+def _brief(error: str) -> str:
+    """'Error: HTTP 500: text' -> 'HTTP 500: text' for a one-line list."""
+    return error[len("Error: "):] if error.startswith("Error: ") else error
+
+
+def wrap_sql(sql: str, width: int = 250) -> str:
+    """Break a long SELECT into lines of at most `width` characters, at a
+    space outside quotes. SAP cuts a freestyle query line at 255 characters,
+    which splits a word and makes the statement invalid. A quoted literal
+    longer than width cannot be split and is left as it is."""
+    out, start, last, quote = list(sql), 0, -1, ""
+    for i, ch in enumerate(sql):
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'`":
+            quote = ch
+        elif ch == " ":
+            last = i
+        elif ch == "\n":
+            start, last = i + 1, -1
+        if i - start >= width and start <= last < i:
+            out[last] = "\n"
+            start, last = last + 1, -1
+    return "".join(out)
+
+
+_LITERAL = re.compile(r"'[^']*'|`[^`]*`|\"[^\"]*\"")
+_FROM_SOURCE = re.compile(
+    r"\bFROM\s+([A-Za-z0-9_/]+(?:\\[A-Za-z0-9_/]+)*)(\s*\()?", re.IGNORECASE)
+
+
+def add_privileged_access(sql: str) -> str:
+    """Put WITH PRIVILEGED ACCESS right after the first FROM source (after its
+    association path or parameters, if any) and before its AS alias: FROM zt
+    WITH PRIVILEGED ACCESS AS t WHERE ... SAP rejects the flag after the
+    alias. Text inside quotes is ignored when looking for FROM. A query that
+    already has the flag, or has no plain FROM source (e.g. FROM ( a JOIN b )),
+    is returned unchanged; only the first source gets the flag."""
+    # Same length as sql, so positions found here fit the original.
+    masked = _LITERAL.sub(lambda m: "x" * len(m.group()), sql)
+    if re.search(r"\bPRIVILEGED\s+ACCESS\b", masked, re.IGNORECASE):
+        return sql
+    m = _FROM_SOURCE.search(masked)
+    if not m:
+        return sql
+    end = m.end(1)
+    if m.group(2):                       # entity( p = 1 ): skip the parameters
+        depth = 1
+        for i in range(m.end(), len(masked)):
+            depth += (masked[i] == "(") - (masked[i] == ")")
+            if depth == 0:
+                end = i + 1
+                break
+        else:
+            return sql
+    return f"{sql[:end]} WITH PRIVILEGED ACCESS{sql[end:]}"
 
 
 def strip_abap_comments(source: str) -> str:
@@ -1624,6 +1706,29 @@ class ADTClient:
                                    body, content_type, timeout)
         return resp
 
+    @staticmethod
+    def _err_text(resp, limit: int = 300) -> str:
+        """SAP's own message of an error response: the <message> of an ADT
+        exception, else the body with its XML tags removed, cut at limit."""
+        _, msg = parse_adt_exception(resp.content)
+        if msg:
+            return msg
+        flat = " ".join(re.sub(r"<[^>]+>", " ", resp.text or "").split())
+        return flat[:limit]
+
+    def _package_of(self, system: System, object_type: str, name: str,
+                    function_group: str | None = None
+                    ) -> tuple[str | None, str | None]:
+        """(package, None) or (None, error). Unlike object_package, a dead
+        session or a missing object is reported as what it is."""
+        ot = OBJECT_TYPE_ALIASES.get(object_type.upper(), object_type.upper())
+        kind, info = self.object_info(system, ot, name, function_group)
+        if kind == "error":
+            return None, info
+        if kind == "missing":
+            return None, f"Error: object not found ({ot} {name.upper()})"
+        return info["package"] or None, None
+
     def _fetch_source(self, system: System, url: str, label: str,
                       accept: str = "text/plain") -> str:
         """GET a source URL; return text or a human-readable error string."""
@@ -1642,7 +1747,7 @@ class ADTClient:
                     f"system {system.name!r}")
         if resp.status_code == 404:
             return f"Error: object not found ({label})"
-        return f"Error: HTTP {resp.status_code}: {resp.text[:300]}"
+        return f"Error: HTTP {resp.status_code}: {self._err_text(resp)}"
 
     def get_source(self, system: System, object_type: str, name: str,
                    function_group: str | None = None) -> str:
@@ -1867,17 +1972,32 @@ class ADTClient:
                f"?sap-client={system.client}&sap-language={system.language}")
         return self._fetch_source(system, url, uri)
 
+    def _include_source(self, system: System, class_name: str,
+                        inc: str) -> str:
+        url = (f"{base_url(system.url)}/sap/bc/adt/oo/classes/"
+               f"{class_name.upper()}/includes/{inc}"
+               f"?sap-client={system.client}&sap-language={system.language}")
+        return self._fetch_source(system, url, f"{class_name} {inc}")
+
     def get_class_include(self, system: System, class_name: str,
                           include: str, start_line: int | None = None,
                           end_line: int | None = None) -> str:
+        """A class include. One that was never created (testclasses are
+        created lazily) is not an error: the reply says it does not exist
+        and counts as empty. A class that does not exist is an error."""
         inc = include.lower()
         if inc not in CLASS_INCLUDES:
             return (f"Error: invalid include {include!r}; "
                     f"valid: {', '.join(sorted(CLASS_INCLUDES))}")
-        url = (f"{base_url(system.url)}/sap/bc/adt/oo/classes/"
-               f"{class_name.upper()}/includes/{inc}"
-               f"?sap-client={system.client}&sap-language={system.language}")
-        src = self._fetch_source(system, url, f"{class_name} {inc}")
+        src = self._include_source(system, class_name, inc)
+        if src.startswith("Error: object not found"):
+            kind, info = self.object_info(system, "CLAS", class_name)
+            if kind == "exists":
+                return (f"(include {inc} does not exist yet on CLAS "
+                        f"{class_name.upper()}; treat it as empty)")
+            if kind == "error":
+                return info
+            return f"Error: object not found (CLAS {class_name.upper()})"
         if src.startswith("Error:"):
             return src
         return slice_lines(src, start_line, end_line)
@@ -1894,7 +2014,7 @@ class ADTClient:
         def fetch(part: str) -> str:
             if part == "main":
                 return self.get_source(system, "CLAS", class_name)
-            return self.get_class_include(system, class_name, part)
+            return self._include_source(system, class_name, part)
 
         with ThreadPoolExecutor(max_workers=len(parts)) as ex:
             srcs = list(ex.map(fetch, parts))
@@ -1987,13 +2107,24 @@ class ADTClient:
         err = fetch(package)
         if err:
             return err
+        if not result:
+            # nodestructure answers an unknown package with an empty list.
+            url = (f"{base_url(system.url)}/sap/bc/adt/packages/"
+                   f"{quote(package.lower(), safe='')}"
+                   f"?sap-client={system.client}")
+            try:
+                resp = self._get(system, url, "*/*")
+            except httpx.HTTPError:
+                return result
+            if resp.status_code == 404:
+                return f"Error: package not found ({package.upper()})"
         return result
 
     def search_objects(self, system: System, query: str,
                        max_results: int = 20) -> list[dict] | str:
         url = (f"{base_url(system.url)}/sap/bc/adt/repository/"
                f"informationsystem/search?operation=quickSearch"
-               f"&query={query}&maxResults={max_results}")
+               f"&query={quote(query, safe='*')}&maxResults={max_results}")
         try:
             resp = self._get(system, url, "application/xml")
         except httpx.HTTPError as e:
@@ -2030,14 +2161,21 @@ class ADTClient:
         if not sources:
             return f"No source objects in package {package}"
         truncated = len(sources) > max_objects
-        chunks = []
+        chunks, failed = [], []
         for o, src in self._fetch_sources(system, sources[:max_objects]):
             if src.startswith("Error:"):
+                if _SESSION_ERR.search(src):
+                    return src
+                failed.append(f"{o['name']} ({_brief(src)})")
                 continue
             chunks.append(f"* ==== {o['type']} {o['name']} ====\n{src}")
         if not chunks:
-            return f"No readable source in package {package}"
+            why = f": {'; '.join(failed)}" if failed else ""
+            return f"Error: no readable source in package {package}{why}"
         out = "\n\n".join(chunks)
+        if failed:
+            out += (f"\n\n* ==== {len(failed)} object(s) could NOT be read, "
+                    f"not included above: {'; '.join(failed)} ====")
         if truncated:
             out += (f"\n\n* ==== truncated at {max_objects} objects "
                     f"({len(sources)} total) ====")
@@ -2075,16 +2213,27 @@ class ADTClient:
 
         with ThreadPoolExecutor(max_workers=min(8, len(targets) or 1)) as ex:
             srcs = list(ex.map(fetch, targets))
-        matches = []
-        for (label, _, _), src in zip(targets, srcs):
+        matches, failed = [], []
+        for (label, _, is_include), src in zip(targets, srcs):
             if src.startswith("Error:"):
+                if _SESSION_ERR.search(src):
+                    return src
+                # A class has no local include until someone creates it.
+                if not (is_include and "not found" in src):
+                    failed.append(f"{label} ({_brief(src)})")
                 continue
             for n, line in enumerate(src.splitlines(), 1):
                 if rx.search(line):
                     matches.append(f"{label}:{n}: {line.strip()}")
+        warn = ""
+        if failed:
+            warn = (f"WARNING: {len(failed)} source(s) could NOT be read and "
+                    f"were not searched: {'; '.join(failed)}")
         if not matches:
-            return f"No matches for {pattern!r} in package {package}"
-        return "\n".join(matches)
+            head = f"No matches for {pattern!r} in package {package}"
+            return (f"{head}, but this is NOT proof it is unused.\n{warn}"
+                    if warn else head)
+        return "\n".join(matches + ([warn] if warn else []))
 
     # --- History / Diff (v2 Phase 2) ---
 
@@ -2118,12 +2267,20 @@ class ADTClient:
 
     def compare_source(self, system: System, object_type: str, name: str,
                        version_uri: str, against: str = "current",
-                       function_group: str | None = None) -> str:
+                       function_group: str | None = None,
+                       include: str | None = None) -> str:
+        """Diff a revision against the current source or another revision.
+        include (CLAS): compare that class include; the version_uri must
+        then be one from get_revisions(..., include=...)."""
         src1 = self.get_revision_source(system, version_uri)
         if src1.startswith("Error:"):
             return src1
         if against == "current":
-            src2 = self.get_source(system, object_type, name, function_group)
+            if include and include.lower() != "main":
+                src2 = self._include_source(system, name, include.lower())
+            else:
+                src2 = self.get_source(system, object_type, name,
+                                       function_group)
             label2 = f"{name}@current"
         else:
             src2 = self.get_revision_source(system, against)
@@ -2165,7 +2322,7 @@ class ADTClient:
             return parse_usage_references(resp.content)
         if resp.status_code == 404:
             return f"Error: object not found ({object_uri})"
-        return f"Error: HTTP {resp.status_code}: {resp.text[:200]}"
+        return f"Error: HTTP {resp.status_code}: {self._err_text(resp)}"
 
     # --- CDS analysis (v2 Phase 4) ---
 
@@ -2284,7 +2441,7 @@ class ADTClient:
             return f"Error: check request failed: {e}"
         if resp.status_code != 200:
             return (f"Error: syntax check failed (HTTP {resp.status_code}): "
-                    f"{resp.text[:300]}")
+                    f"{self._err_text(resp)}")
         if is_login_page(resp):
             return (f"Error: session expired for system {system.name!r} "
                     f"— refresh cookies and retry")
@@ -2470,7 +2627,7 @@ class ADTClient:
             return f"Error: pretty print request failed: {e}"
         if resp.status_code != 200:
             return (f"Error: pretty print failed (HTTP {resp.status_code}): "
-                    f"{resp.text[:300]}")
+                    f"{self._err_text(resp)}")
         if is_login_page(resp):
             return (f"Error: session expired for system {system.name!r} "
                     f"— refresh cookies and retry")
@@ -2595,7 +2752,7 @@ class ADTClient:
             return f"Error: unit test request failed: {e}"
         if resp.status_code != 200:
             return (f"Error: unit test run failed (HTTP {resp.status_code}): "
-                    f"{resp.text[:300]}")
+                    f"{self._err_text(resp)}")
         if is_login_page(resp):
             return (f"Error: session expired for system {system.name!r} "
                     f"— refresh cookies and retry")
@@ -2637,14 +2794,21 @@ class ADTClient:
     # --- Data preview (CDS view / Open SQL) ---
 
     def data_preview_rows(self, system: System, query: str,
-                          max_rows: int = 100) -> dict | str:
+                          max_rows: int = 100,
+                          privileged: bool = True) -> dict | str:
         """{columns, rows, total, query} for an entity name or a SELECT, or
-        an error string. SAP's error message is taken out of its XML."""
+        an error string. SAP's error message is taken out of its XML.
+
+        privileged=True adds WITH PRIVILEGED ACCESS after the FROM source, so
+        the CDS access control (DCL) does not filter the rows."""
         q = (query or "").strip()
         if not q:
             return "Error: empty query"
         if not re.search(r"\bselect\b", q, re.IGNORECASE):
             q = f"SELECT * FROM {q}"
+        if privileged:
+            q = add_privileged_access(q)
+        q = wrap_sql(q)
         url = (f"{base_url(system.url)}/sap/bc/adt/datapreview/freestyle"
                f"?rowNumber={max_rows}")
         accept = "application/vnd.sap.adt.datapreview.table.v1+xml"
@@ -2657,7 +2821,7 @@ class ADTClient:
             _, message = parse_adt_exception(resp.content)
             return (f"Error: {message}" if message else
                     f"Error: data preview failed (HTTP {resp.status_code}): "
-                    f"{resp.text[:300]}")
+                    f"{self._err_text(resp)}")
         if is_login_page(resp):
             return (f"Error: session expired for system {system.name!r} "
                     f"— refresh cookies and retry")
@@ -2666,13 +2830,13 @@ class ADTClient:
         return res
 
     def data_preview(self, system: System, query: str,
-                     max_rows: int = 100) -> str:
+                     max_rows: int = 100, privileged: bool = True) -> str:
         """Preview data for a CDS entity name or an Open SQL SELECT.
 
         A bare entity name is wrapped as `SELECT * FROM <name>`. Returns a
         text table (columns + up to max_rows rows).
         """
-        res = self.data_preview_rows(system, query, max_rows)
+        res = self.data_preview_rows(system, query, max_rows, privileged)
         if isinstance(res, str):
             return res
         cols, rows = res["columns"], res["rows"]
@@ -2730,12 +2894,12 @@ class ADTClient:
             return f"Error: trace parameters request failed: {e}"
         if pr.status_code != 200:
             return (f"Error: trace parameters failed (HTTP {pr.status_code}): "
-                    f"{pr.text[:200]}")
+                    f"{self._err_text(pr)}")
         pid = pr.headers.get("location", "")
         m = re.search(rf"({re.escape(self.TRACES_BASE)}/parameters/\w+)",
                       pid + " " + pr.text)
         if not m:
-            return f"Error: no parametersId returned: {pr.text[:200]}"
+            return f"Error: no parametersId returned: {self._err_text(pr)}"
         pid = m.group(1)
         expires = (datetime.datetime.utcnow()
                    + datetime.timedelta(minutes=expires_minutes)
@@ -2755,7 +2919,7 @@ class ADTClient:
             return f"Error: trace request failed: {e}"
         if rr.status_code not in (200, 201):
             return (f"Error: trace request failed (HTTP {rr.status_code}): "
-                    f"{rr.text[:200]}")
+                    f"{self._err_text(rr)}")
         return (f"OK: trace armed (process={process_type}, "
                 f"max_executions={max_executions}, expires in "
                 f"{expires_minutes}min). Run the workload now, then call "
@@ -2947,8 +3111,11 @@ class ADTClient:
         if resp.status_code == 404:
             return (f"Error: no release info ({object_type.upper()} "
                     f"{name.upper()}) — object unknown or not releasable")
+        if resp.status_code == 400:
+            return (f"Error: object not found ({object_type.upper()} "
+                    f"{name.upper()})")
         if resp.status_code != 200:
-            return f"Error: HTTP {resp.status_code}: {resp.text[:200]}"
+            return f"Error: HTTP {resp.status_code}: {self._err_text(resp)}"
         if is_login_page(resp):
             return (f"Error: session expired for system {system.name!r} "
                     f"— refresh cookies and retry")
@@ -2976,6 +3143,50 @@ class ADTClient:
                 f"  cloud={'yes' if c['cloud'] else 'no'}"
                 f" keyUser={'yes' if c['keyUser'] else 'no'}{succ}")
         return "\n".join(lines)
+
+    def release_line(self, system: System, object_type: str, name: str,
+                     function_group: str | None = None) -> str:
+        """One line: 'NAME TYPE RELEASED C1' for a released object. An
+        unreleased one adds its successors on a second line; a failure is
+        'NAME TYPE error: ...'."""
+        ot = OBJECT_TYPE_ALIASES.get(object_type.upper(), object_type.upper())
+        label = f"{name.upper()} {ot}"
+        try:
+            root_path = object_root_path(ot, name, function_group)
+        except ValueError as e:
+            return f"{label} error: {e}"
+        endpoint = (f"{base_url(system.url)}/sap/bc/adt/apireleases/"
+                    f"{quote(root_path, safe='')}"
+                    f"?sap-client={system.client}")
+        try:
+            resp = self._get(system, endpoint,
+                             "application/vnd.sap.adt.apirelease.v10+xml")
+        except httpx.HTTPError as e:
+            return f"{label} error: request failed: {e}"
+        if resp.status_code == 400:
+            # SAP answers 400, not 404, for an object that does not exist.
+            return f"{label} not found"
+        if resp.status_code == 404:
+            return f"{label} no release info (unknown or not releasable)"
+        if resp.status_code != 200:
+            return f"{label} error: HTTP {resp.status_code}"
+        if is_login_page(resp):
+            return (f"{label} error: session expired for system "
+                    f"{system.name!r}; refresh cookies and retry")
+        contracts = [c for c in parse_release_state(resp.content)["contracts"]
+                     if c["state"] or c["cloud"] or c["keyUser"]
+                     or c["successors"]]
+        released = [c["contract"] for c in contracts
+                    if c["cloud"] and c["state"] == "RELEASED"]
+        if released:
+            return f"{label} RELEASED {','.join(released)}"
+        states = ",".join(sorted({c["state"] for c in contracts
+                                  if c["state"]})) or "none"
+        succ = sorted({s for c in contracts for s in c["successors"]})
+        line = f"{label} NOT RELEASED (state: {states})"
+        if succ:
+            line += f"\n  successors: {', '.join(succ)}"
+        return line
 
     # --- ABAP feeds (gateway log, system messages, monitoring) ---
 
@@ -3104,7 +3315,7 @@ class ADTClient:
             return (f"Error: auth failed (HTTP {resp.status_code}) — refresh "
                     f"cookies for system {system.name!r}")
         if resp.status_code != 200:
-            return f"Error: HTTP {resp.status_code}: {resp.text[:200]}"
+            return f"Error: HTTP {resp.status_code}: {self._err_text(resp)}"
         if is_login_page(resp):
             return (f"Error: session expired for system {system.name!r} "
                     f"— refresh cookies and retry")
@@ -3138,7 +3349,7 @@ class ADTClient:
         except httpx.HTTPError as e:
             return f"Error: request failed: {e}"
         if resp.status_code not in (200, 201):
-            return f"Error: create failed (HTTP {resp.status_code}): {resp.text[:300]}"
+            return f"Error: create failed (HTTP {resp.status_code}): {self._err_text(resp)}"
         if is_login_page(resp):
             return (f"Error: session expired for system {system.name!r} "
                     f"— refresh cookies and retry")
@@ -3149,7 +3360,7 @@ class ADTClient:
                           resp.text)
             number = m.group(1) if m else ""
         if not number:
-            return f"Error: created but no request number returned: {resp.text[:200]}"
+            return f"Error: created but no request number returned: {self._err_text(resp)}"
         return f"OK: created transport {number} ({description})"
 
     # --- Context compression (v2 Phase 6) ---
@@ -3341,7 +3552,7 @@ class ADTClient:
         # (local / no version mgmt) and does NOT block writes — a PUT with the
         # handle still succeeds. Only a missing handle is a real failure.
         if not handle:
-            return "", f"Error: no lock handle returned: {resp.text[:200]}"
+            return "", f"Error: no lock handle returned: {self._err_text(resp)}"
         return handle, None
 
     def _put_source(self, system: System, source_url: str, source: str,
@@ -3374,7 +3585,7 @@ class ADTClient:
             return (f"Error: auth failed during write (HTTP {resp.status_code}) "
                     f"for system {system.name!r} — cookie/session expired; "
                     f"refresh cookies and retry")
-        return f"Error: update failed (HTTP {resp.status_code}): {resp.text[:300]}"
+        return f"Error: update failed (HTTP {resp.status_code}): {self._err_text(resp)}"
 
     def _unlock(self, system: System, root_url: str, handle: str,
                 token: str, wk: dict) -> bool:
@@ -3392,27 +3603,15 @@ class ADTClient:
 
     def activate(self, system: System, object_type: str, name: str,
                  function_group: str | None = None) -> str:
-        try:
-            root_path = object_root_path(object_type, name, function_group)
-        except ValueError as e:
-            return f"Error: {e}"
-        body = (f'<?xml version="1.0" encoding="UTF-8"?>'
-                f'<adtcore:objectReferences '
-                f'xmlns:adtcore="http://www.sap.com/adt/core">'
-                f'<adtcore:objectReference adtcore:uri="{root_path}" '
-                f'adtcore:name="{name.upper()}"/>'
-                f'</adtcore:objectReferences>').encode("utf-8")
-        url = (f"{base_url(system.url)}/sap/bc/adt/activation"
-               f"?method=activate&preauditRequested=true")
-        try:
-            resp = self._post(system, url, "application/xml", body, "application/xml")
-        except httpx.HTTPError as e:
-            return f"Error: activate request failed: {e}"
+        resp = self._post_activation(system, [(object_type, name,
+                                               function_group)])
+        if isinstance(resp, str):
+            return resp
         return self._activation_result(system, resp)
 
     def _activation_result(self, system: System, resp) -> str:
         if resp.status_code not in (200, 202):
-            return f"Error: activate failed (HTTP {resp.status_code}): {resp.text[:200]}"
+            return f"Error: activate failed (HTTP {resp.status_code}): {self._err_text(resp)}"
         # An expired session answers 200 with an HTML login page, which does
         # not parse as XML and would otherwise read as a clean activation.
         if is_login_page(resp):
@@ -3443,7 +3642,7 @@ class ADTClient:
             return resp
         if resp.status_code not in (200, 202):
             return (f"Error: activate failed (HTTP {resp.status_code}): "
-                    f"{resp.text[:200]}")
+                    f"{self._err_text(resp)}")
         if is_login_page(resp):
             return (f"Error: session expired for system {system.name!r} "
                     f"(got SAML login page) — refresh cookies and retry")
@@ -3470,9 +3669,62 @@ class ADTClient:
                f"?method=activate&preauditRequested=true")
         try:
             return self._post(system, url, "application/xml",
-                              body, "application/xml")
+                              body, "application/xml",
+                              timeout=self.ACTIVATION_TIMEOUT)
+        except httpx.ConnectTimeout as e:      # never reached SAP
+            return f"Error: activate request failed: {e}"
+        except httpx.TimeoutException:
+            return self._after_activation_timeout(system, refs)
         except httpx.HTTPError as e:
             return f"Error: activate request failed: {e}"
+
+    # Activating many objects can take minutes; the 30s client default is far
+    # too short. After a timeout SAP usually still finishes the job, so the
+    # inactive list is polled before anything is reported as failed.
+    ACTIVATION_TIMEOUT = 120.0
+    ACTIVATION_POLLS = 6
+    ACTIVATION_POLL_SECONDS = 10.0
+
+    def _still_inactive(self, system: System,
+                        refs: list[tuple[str, str, str | None]]
+                        ) -> "list[str] | str":
+        """Names of refs that are still on the inactive list, or an error."""
+        inactive = self.inactive_objects(system)
+        if not isinstance(inactive, set):
+            return inactive
+        left = []
+        for ot, name, fg in refs:
+            root = object_root_path(ot, name, fg).lower()
+            if any(u == root or u.startswith((root + "/", root + "#"))
+                   for u in inactive):
+                left.append(name.upper())
+        return left
+
+    def _after_activation_timeout(self, system: System,
+                                  refs: list[tuple[str, str, str | None]]):
+        """The activate request timed out on our side. Wait for SAP to finish:
+        if nothing is inactive any more, answer like a clean activation (a
+        synthetic empty 200); else return an error naming what is left."""
+        left: "list[str] | str" = []
+        for i in range(self.ACTIVATION_POLLS):
+            left = self._still_inactive(system, refs)
+            if isinstance(left, str) or not left:
+                break
+            if i < self.ACTIVATION_POLLS - 1:
+                time.sleep(self.ACTIVATION_POLL_SECONDS)
+        if isinstance(left, str):
+            return (f"Error: activation request timed out after "
+                    f"{self.ACTIVATION_TIMEOUT:.0f}s and the result could not "
+                    f"be checked ({left}). SAP may still be activating; check "
+                    f"with get_object_info before retrying.")
+        if not left:
+            return httpx.Response(200, content=b"<activation/>",
+                                  headers={"content-type": "application/xml"})
+        return (f"Error: activation request timed out after "
+                f"{self.ACTIVATION_TIMEOUT:.0f}s and still inactive: "
+                f"{', '.join(left)}. SAP may still be working or the "
+                f"activation failed; check with get_object_info, then retry "
+                f"activate.")
 
     def object_package(self, system: System, object_type: str,
                        name: str, function_group: str | None = None) -> str | None:
@@ -3609,7 +3861,9 @@ class ADTClient:
             root_url = self.object_root_url(system, object_type, name, function_group)
         except ValueError as e:
             return f"Error: {e}"
-        pkg = self.object_package(system, object_type, name, function_group)
+        pkg, perr = self._package_of(system, object_type, name, function_group)
+        if perr:
+            return perr
         gate = check_write(system, pkg or "", name)
         if gate:
             return gate
@@ -3638,7 +3892,9 @@ class ADTClient:
                     f"{', '.join(sorted(CLASS_INCLUDES))}")
         if not system.allow_write:
             return check_write(system, "")
-        pkg = self.object_package(system, "CLAS", class_name)
+        pkg, perr = self._package_of(system, "CLAS", class_name)
+        if perr:
+            return perr
         gate = check_write(system, pkg or "", class_name)
         if gate:
             return gate
@@ -3706,7 +3962,7 @@ class ADTClient:
         except httpx.HTTPError as e:
             return f"Error: create request failed: {e}"
         if resp.status_code not in (200, 201):
-            return f"Error: create failed (HTTP {resp.status_code}): {resp.text[:300]}"
+            return f"Error: create failed (HTTP {resp.status_code}): {self._err_text(resp)}"
         if is_login_page(resp):
             return (f"Error: session expired for system {system.name!r} "
                     f"(got SAML login page) — object was NOT created; refresh "

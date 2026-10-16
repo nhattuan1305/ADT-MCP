@@ -881,3 +881,145 @@ def test_a_status_baseline_does_not_count_as_created_here(tmp_path):
     push_local(adt, _system(), d, "status")
     out = push_local(adt, _system(), d, "sync", phase=1)
     assert "manifest says create" in out and adt.kinds("put") == []
+
+
+def test_sync_does_not_repeat_warnings_of_an_unchanged_object(tmp_path):
+    d = _case(tmp_path, [_ddls("ZI_A", action="edit")],
+              {"DDLS/ZI_A.ddls": "line1\n"})
+    adt = FakeADT()
+    adt.packages[("DDLS", "ZI_A")] = "ZPKG"
+    adt.sources[("DDLS", "ZI_A", "main")] = "line1"
+    adt.check_result[("DDLS", "ZI_A")] = [
+        {"type": "W", "text": "same old warning", "line": "1", "column": "1",
+         "uri": ""}]
+    out = push_local(adt, _system(), d, "sync", phase=1)
+    assert "unchanged, check ok, 1 warning(s)" in out
+    assert "same old warning" not in out
+
+
+# === deploy =================================================================
+
+class DeployADT(FakeADT):
+    def __init__(self):
+        super().__init__()
+        self.unit = {}          # class name -> run_unit_tests reply
+
+    def run_unit_tests(self, system, ot, name, **kw):
+        self.calls.append(("tests", ot, name))
+        return self.unit.get(name, "2 test method(s), 0 failed in CLAS " + name)
+
+
+def _dclas(name, tests=True):
+    files = {"main": f"CLAS/{name}.main.abap"}
+    if tests:
+        files["testclasses"] = f"CLAS/{name}.testclasses.abap"
+    return {"type": "CLAS", "name": name, "action": "create", "phase": 1,
+            "files": files}
+
+
+def _deploy_case(tmp_path, tests=True):
+    files = {"CLAS/ZCL_A.main.abap": "m", "DDLS/ZI_A.ddls": "a"}
+    if tests:
+        files["CLAS/ZCL_A.testclasses.abap"] = "t"
+    return _case(tmp_path, [_ddls("ZI_A"), _dclas("ZCL_A", tests)], files)
+
+
+def test_deploy_runs_sync_activate_and_tests_in_one_reply(tmp_path):
+    d = _deploy_case(tmp_path)
+    adt = DeployADT()
+    out = push_local(adt, _system(), d, "deploy", phase=1)
+    assert [c[0] for c in adt.calls if c[0] in ("check", "activate", "tests")] \
+        == ["check", "check", "activate", "tests"]
+    assert "== 1 sync ==" in out and "== 2 activate ==" in out
+    assert "OK   ZCL_A  2 test method(s), 0 failed" in out
+    assert "SUMMARY deploy all steps ok" in out
+    res = _result_json(out)
+    assert res["stopped"] is None and res["tests"][0]["ok"] is True
+    assert [o["name"] for o in res["activate"]] == ["ZI_A", "ZCL_A"]
+
+
+def test_deploy_stops_when_check_has_errors(tmp_path):
+    d = _deploy_case(tmp_path)
+    adt = DeployADT()
+    adt.check_result[("DDLS", "ZI_A")] = [
+        {"type": "E", "text": "Field unknown", "line": "4", "column": "2",
+         "uri": ""}]
+    out = push_local(adt, _system(), d, "deploy", phase=1)
+    assert adt.kinds("activate") == [] and adt.kinds("tests") == []
+    assert "Field unknown" in out
+    assert "STOPPED at sync: nothing was activated" in out
+    assert _result_json(out)["stopped"] == "sync"
+
+
+def test_deploy_stops_when_activation_fails(tmp_path):
+    d = _deploy_case(tmp_path)
+    adt = DeployADT()
+    adt.activation = [{"type": "E", "text": "Bad", "line": "1",
+                       "obj": "Data Definition ZI_A",
+                       "href": "/sap/bc/adt/ddic/ddl/sources/zi_a/source/main#start=1,1"}]
+    adt.inactive = {"/sap/bc/adt/ddic/ddl/sources/zi_a"}
+    out = push_local(adt, _system(), d, "deploy", phase=1)
+    assert adt.kinds("tests") == []
+    assert "STOPPED at activate: tests not run" in out
+
+
+def test_deploy_shows_details_only_for_a_failing_class(tmp_path):
+    d = _deploy_case(tmp_path)
+    adt = DeployADT()
+    adt.unit["ZCL_A"] = ("2 test method(s), 1 failed in CLAS ZCL_A:\n"
+                         "  [FAIL] LTC->T1\n      critical: expected 1")
+    out = push_local(adt, _system(), d, "deploy", phase=1)
+    assert "ERR  ZCL_A" in out and "[FAIL] LTC->T1" in out
+    assert "tests FAILED (the code is active)" in out
+    res = _result_json(out)
+    assert res["stopped"] == "tests" and res["tests"][0]["failed"] == 1
+
+
+def test_deploy_without_test_classes_says_so(tmp_path):
+    d = _deploy_case(tmp_path, tests=False)
+    adt = DeployADT()
+    out = push_local(adt, _system(), d, "deploy", phase=1)
+    assert adt.kinds("tests") == []
+    assert "no class with a testclasses file" in out
+    assert "SUMMARY deploy all steps ok" in out
+
+
+def test_deploy_session_loss_in_tests_keeps_the_finished_steps(tmp_path):
+    d = _deploy_case(tmp_path)
+    adt = DeployADT()
+    adt.unit["ZCL_A"] = EXPIRED
+    out = push_local(adt, _system(), d, "deploy", phase=1)
+    assert out.startswith("Error: session expired")      # the keeper reruns
+    assert "deploy stopped at tests" in out and "== 2 activate ==" in out
+    assert _result_json(out)["stopped"] == "tests"
+    assert [o["name"] for o in _result_json(out)["activate"]] == ["ZI_A",
+                                                                  "ZCL_A"]
+
+
+def test_deploy_refused_activation_gives_the_reason_in_json(tmp_path):
+    d = _deploy_case(tmp_path)
+    adt = DeployADT()
+    adt.packages[("DDLS", "ZI_A")] = "ZPKG"   # exists, so create is refused
+    out = push_local(adt, _system(), d, "deploy", phase=1, output="json")
+    res = json.loads(out[len("RESULT_JSON "):]) if out.startswith("RESULT_JSON") \
+        else _result_json(out)
+    assert res["stopped"] == "sync"
+
+
+def test_status_reports_a_missing_local_file_instead_of_failing(tmp_path):
+    d = _case(tmp_path, [_ddls("ZI_A", action="edit"),
+                         _ddls("ZI_B", action="edit")],
+              {"DDLS/ZI_A.ddls": "a", "DDLS/ZI_B.ddls": "b"})
+    (tmp_path / "DDLS" / "ZI_B.ddls").unlink()
+    adt = FakeADT()
+    for n in ("ZI_A", "ZI_B"):
+        adt.packages[("DDLS", n)] = "ZPKG"
+        adt.sources[("DDLS", n, "main")] = "a" if n == "ZI_A" else "b"
+    out = push_local(adt, _system(), d, "status", phase=1)
+    assert not out.startswith("Error:")
+    assert "DDLS/ZI_B.ddls: local file not found" in out
+    files = _files(out)
+    assert files["ZI_A"] == {"main": "same"}
+    assert files["ZI_B"] == {"main": "local_missing"}
+    # sync still refuses a missing file up front
+    assert push_local(adt, _system(), d, "sync", phase=1).startswith("Error:")

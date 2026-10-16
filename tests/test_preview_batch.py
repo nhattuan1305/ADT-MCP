@@ -23,8 +23,9 @@ class FakeADT:
         self.answers = answers      # sql -> result dict or error string
         self.calls = []
 
-    def data_preview_rows(self, system, sql, max_rows):
+    def data_preview_rows(self, system, sql, max_rows, privileged=True):
         self.calls.append((sql, max_rows))
+        self.privileged = privileged
         return self.answers[sql]
 
 

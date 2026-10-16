@@ -1,12 +1,14 @@
 """push_local: push a local folder of ABAP sources to SAP, phase by phase.
 
 The folder holds manifest.json (object list, in processing order) and the
-source files it names. Four modes:
+source files it names. Modes:
 
 - sync:     create missing objects, write changed files as inactive, check.
 - check:    check the local files of objects already on SAP; write nothing.
 - activate: activate the scope in one call, only if the last sync checked
             clean and neither the files nor SAP changed since.
+- deploy:   sync, then activate, then ABAP Unit of the classes that have a
+            testclasses file, in one call; stops at the first failing step.
 - status:   compare each local file with SAP by hash; write nothing, print
             no source. Tells whether local or SAP changed since the last sync.
 
@@ -30,7 +32,7 @@ CLASS_ROLES = ["main", "definitions", "implementations", "macros",
 SOURCE_TYPES = {"TABL", "DDLS", "DDLX", "DCLS", "BDEF", "SRVD", "CLAS",
                 "INTF", "PROG"}
 CREATE_ONLY_TYPES = {"SRVB"}
-MODES = ("sync", "check", "activate", "status", "accept_sap")
+MODES = ("sync", "check", "activate", "status", "accept_sap", "deploy")
 OUTPUTS = ("both", "table", "json")
 ERROR_TYPES = ("E", "A", "X")
 STATE_FILE = ".push-state.json"
@@ -64,6 +66,19 @@ def push_local(adt, system: System, dir: str, mode: str,
 
 _norm = normalize_source
 _hash = source_hash
+
+
+_POOL_FRAME = re.compile(
+    r"^CLASS (\S+) DEFINITION [^.]*?\bFOR BEHAVIOR OF \S+? ?\. ENDCLASS\. "
+    r"CLASS \1 IMPLEMENTATION ?\. ENDCLASS\.$", re.IGNORECASE)
+
+
+def _is_behavior_pool_frame(source: str) -> bool:
+    """True for the empty main source ADT creates for a behavior pool: only
+    CLASS ... DEFINITION ... FOR BEHAVIOR OF ... and an empty IMPLEMENTATION.
+    Like SAP's template comment, it holds no code of anyone's."""
+    flat = " ".join(strip_abap_comments(source).split())
+    return bool(_POOL_FRAME.match(flat))
 
 
 def _short(text: str) -> str:
@@ -170,10 +185,16 @@ class _Obj:
             self.paths[role] = _inside(root, rel, self.key)
         self.root_path = object_root_path(self.type, self.name)
 
-    def read(self) -> dict[str, str]:
+    def read(self, tolerant: bool = False) -> dict[str, str]:
+        """Local file texts by role. A missing file stops the run, except
+        with tolerant (status): it is listed in self.missing instead."""
         out = {}
+        self.missing: list[str] = []
         for role, path in self.paths.items():
             if not path.is_file():
+                if tolerant:
+                    self.missing.append(role)
+                    continue
                 raise PushError(f"{self.key}: file not found: {self.files[role]}")
             out[role] = path.read_text(encoding="utf-8-sig")
         return out
@@ -262,7 +283,8 @@ class _Run:
             self.objs = [o for o in all_objs if o.key in wanted]
         self.phase = phase
         # Read every file up front: a missing file stops the run before SAP.
-        self.local = {o.key: o.read() for o in self.objs}
+        self.local = {o.key: o.read(tolerant=(mode == "status"))
+                      for o in self.objs}
         self.state = self._load_state()
         self.lines: list[str] = []
         self.results: list[dict] = []
@@ -383,6 +405,8 @@ class _Run:
     def execute(self) -> str:
         current = ""
         try:
+            if self.mode == "deploy":
+                return self._deploy()
             if self.mode == "activate":
                 return self._activate()
             if self.mode == "status":
@@ -436,7 +460,12 @@ class _Run:
             text = f"{prefix}check ok, {warnings} warning(s)"
         else:
             text = f"{prefix}check ok"
-        self._add(o, not errors, text, self._msg_lines(o, msgs), **extra,
+        # An object sync did not touch keeps its old warnings: only the count
+        # is shown, not the same list again on every sync.
+        untouched = (extra.get("written") is False
+                     and not extra.get("created"))
+        detail = [] if untouched and not errors else self._msg_lines(o, msgs)
+        self._add(o, not errors, text, detail, **extra,
                   check="error" if errors else "ok", errors=errors,
                   warnings=warnings)
         return None
@@ -681,6 +710,9 @@ class _Run:
                     "local": None, "sap": _hash(sap), "at": _now(),
                     "baseline": "status"}
                 self.baselines += 1
+        for role in o.missing:
+            files[role] = "local_missing"
+            detail.append(f"     {o.files[role]}: local file not found")
         n_diff = sum(1 for st in files.values() if st != "same")
         extra = self._extra_on_sap(o, files, detail)
         if not o.files:
@@ -719,7 +751,8 @@ class _Run:
                 files[role] = "error"
                 detail.append(f"     {role} (not in manifest): cannot read "
                               f"SAP source: {_short(err)}")
-            elif strip_abap_comments(sap).strip():
+            elif (strip_abap_comments(sap).strip()
+                  and not (role == "main" and _is_behavior_pool_frame(sap))):
                 files[role] = "extra_on_sap"
                 extra += 1
                 detail.append(f"     {role} (not in manifest): has code on "
@@ -830,6 +863,131 @@ class _Run:
                 if len(bad) > 6:
                     out.append(f"    ... {len(bad) - 6} more")
         return out
+
+    # --- deploy: sync, activate, unit tests in one call ----------------------
+
+    def _deploy(self) -> str:
+        """sync (write + check), then activate, then ABAP Unit of the classes
+        that have a testclasses file. A step that fails stops the run, and
+        the reply says which step and why; later steps do not run."""
+        want, self.output = self.output, "table"
+        steps: list[tuple[str, str]] = []
+        data: dict = {}
+        run = {"step": "sync", "stopped": "", "gone": ""}
+        try:
+            self._deploy_steps(steps, data, run)
+        except SessionGone as e:
+            # Keep what the finished steps produced. The reply starts with
+            # the error, so the server's session keeper logs in and reruns.
+            run["gone"], run["stopped"] = str(e), run["step"]
+            if run["step"] == "sync":
+                data["sync"] = self.results
+                self.mode = "sync"
+                steps.append(("1 sync (interrupted)",
+                              self._report("session expired").split("\n", 1)[1]))
+            else:
+                steps.append((run["step"] + " (interrupted)",
+                              "(the SAP session expired during this step)"))
+        finally:
+            self.mode, self.output = "deploy", want
+        stopped, gone = run["stopped"], run["gone"]
+
+        head = (f"push_local {self.case} {self.scope_label} deploy "
+                f"— {len(self.objs)} object(s)")
+        if gone:
+            verdict = f"STOPPED at {stopped}: SAP session expired"
+        elif stopped == "tests":
+            verdict = "tests FAILED (the code is active)"
+        elif stopped:
+            verdict = (f"STOPPED at {stopped}: "
+                       + {"sync": "nothing was activated, tests not run",
+                          "activate": "tests not run"}[stopped])
+        else:
+            verdict = "all steps ok"
+        result = "RESULT_JSON " + json.dumps(
+            {"case": self.case, "system": self.system.name, "mode": "deploy",
+             "phase": self.phase, "stopped": stopped or None, **data},
+            ensure_ascii=False, separators=(",", ":"))
+        prefix = (f"{gone} — deploy stopped at {stopped}; finished work is "
+                  f"saved in {STATE_FILE}, rerun is safe\n" if gone else "")
+        if want == "json":
+            return prefix + result
+        out = [head]
+        for title, text in steps:
+            out += [f"== {title} ==", text]
+        out.append(f"SUMMARY deploy {verdict}")
+        if want == "both":
+            out.append(result)
+        return prefix + "\n".join(out)
+
+    def _deploy_steps(self, steps: list, data: dict, run: dict) -> None:
+        def section(mode: str, stop: str = "") -> str:
+            self.mode = mode
+            return self._report(stop).split("\n", 1)[1]   # drop the head line
+
+        # 1. sync
+        self.mode, stop = "sync", ""
+        try:
+            for o in self.objs:
+                if self._sync_one(o):
+                    stop = f"at {o.key}"
+                    break
+        finally:
+            self._save_state()
+        data["sync"] = self.results
+        steps.append(("1 sync", section("sync", stop)))
+        if stop or not all(r["ok"] for r in self.results):
+            run["stopped"] = "sync"
+            return
+        self.lines, self.results = [], []
+
+        # 2. activate
+        run["step"] = "activate"
+        self.mode = "activate"
+        text = self._activate()
+        if text.startswith("Error:"):
+            steps.append(("2 activate", text))
+            data["error"] = text
+            run["stopped"] = "activate"
+            return
+        steps.append(("2 activate", text.split("\n", 1)[1]))
+        data["activate"] = self.results
+        if not all(r["ok"] for r in self.results):
+            run["stopped"] = "activate"
+            return
+
+        # 3. unit tests
+        run["step"] = "tests"
+        lines, tests = self._run_tests()
+        steps.append(("3 unit tests", "\n".join(lines)))
+        data["tests"] = tests
+        if not all(t["ok"] for t in tests):
+            run["stopped"] = "tests"
+
+    def _run_tests(self) -> tuple[list[str], list[dict]]:
+        """Run ABAP Unit for each class that has a testclasses file. A clean
+        class shows its summary line only; a failing one shows the details."""
+        classes = [o for o in self.objs
+                   if o.type == "CLAS" and "testclasses" in o.files]
+        if not classes:
+            return ["(no class with a testclasses file in this scope)"], []
+        lines, tests = [], []
+        for o in classes:
+            res = self._sap(self.adt.run_unit_tests(self.system, "CLAS",
+                                                    o.name))
+            m = re.match(r"(\d+) test method\(s\), (\d+) failed", res)
+            failed = int(m.group(2)) if m else 0
+            ok = bool(m or res.startswith("No ABAP Unit tests found")) \
+                and not failed
+            tests.append({"type": o.type, "name": o.name, "ok": ok,
+                          "failed": failed,
+                          "tests": int(m.group(1)) if m else 0})
+            if ok:
+                lines.append(f"OK   {o.name}  {res.splitlines()[0]}")
+            else:
+                lines.append(f"ERR  {o.name}")
+                lines += [f"     {x}" for x in res.splitlines()]
+        return lines, tests
 
     def _activate(self) -> str:
         refusals = []

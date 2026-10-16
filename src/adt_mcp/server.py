@@ -1,6 +1,7 @@
 """FastMCP server wiring registry + ADT client into MCP tools."""
 import functools
 import inspect
+import json
 import logging
 import os
 import re
@@ -12,7 +13,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, HTMLResponse, PlainTextResponse
 from .paths import cookies_dir as _cookies_dir, web_dir as _web_dir
 from .registry import System, SystemRegistry
-from .adt_client import ADTClient, slice_lines
+from .adt_client import (ADTClient, LARGE_SOURCE_CHARS, check_write,
+                         large_source_reply, slice_lines)
+from . import batch_objects as _batch
 from .push_local import push_local as _push_local
 from .preview_batch import data_preview_batch as _data_preview_batch
 from .cookie_refresh import refresh_cookies, interactive_login, cdp_capture
@@ -44,6 +47,25 @@ def format_connections(rows: list[dict]) -> str:
             f"- {r['name']}: {mark} | user {user} | "
             f"{r['url']} (client {r['client']}, auth {r['auth']}){detail}")
     return "\n".join(lines)
+
+
+def with_result(tool: str, obj: str, res: str) -> str:
+    """res plus a last line RESULT_JSON {tool, object, ok, status}, so a
+    caller reads the outcome from JSON instead of guessing from the text.
+    status: activated | activated_with_warnings | saved_not_activated | error.
+    The text itself is unchanged and still starts with "Error:" on failure."""
+    failed = res.startswith("Error:")
+    if failed:
+        status = "saved_not_activated" if "source saved" in res else "error"
+    elif res.startswith("OK with"):
+        status = "activated_with_warnings"
+    elif "(not activated)" in res:
+        status = "saved_not_activated"
+    else:
+        status = "activated"
+    payload = {"tool": tool, "object": obj, "ok": not failed,
+               "status": status}
+    return f"{res}\nRESULT_JSON {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
 
 
 def resolve_and_get(registry: SystemRegistry, adt: ADTClient,
@@ -216,23 +238,45 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         return format_connections(adt.check_connections(registry.list()))
 
     @tool("get_source")
-    def get_source(system: str, object_type: str, name: str,
+    def get_source(system: str, object_type: str | None = None,
+                   name: str | None = None,
                    function_group: str | None = None,
                    start_line: int | None = None,
                    end_line: int | None = None,
                    section: str | None = None,
-                   to_file: str | None = None) -> str:
+                   to_file: str | None = None,
+                   objects: list[dict | str] | None = None,
+                   to_dir: str | None = None,
+                   full: bool = False) -> str:
         """Fetch ABAP source. object_type CLAS/PROG/INTF/INCL/FUGR/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU, or MSAG for message class texts; FUGR needs function_group.
 
-        start_line/end_line (1-based, inclusive) return only that range. For a
-        large class, call get_object_structure first.
+        start_line/end_line (1-based, inclusive) return only that range. A
+        source over 20000 chars is not returned whole: you get its size and
+        outline instead (read a part, or pass full=true for everything).
         section="public" (CLAS/INTF): only the public declarations (method
         signatures, types, constants), comments removed.
         to_file=<absolute path>: write the source to that file and return
         only the file list + outline; then Grep/Read the file. A CLAS also
         writes its non-empty includes next to it (.locals_def/.locals_imp/
         .macros/.testclasses.abap, abapGit names; main e.g. ZCL_X.clas.abap).
+        Several objects at once: objects=[{"type":"DDLS","name":"ZI_A"},...]
+        with to_dir=<absolute folder> (max 50): one file per object in that
+        folder, the reply is the file list + outline per object.
         """
+        if objects or to_dir:
+            if not objects or not to_dir:
+                return "Error: objects and to_dir must be given together"
+            if object_type or name or function_group or to_file or section \
+                    or start_line or end_line:
+                return ("Error: with objects/to_dir pass only those "
+                        "(object_type, name, to_file, section, start_line, "
+                        "end_line cannot be mixed in)")
+            sys, err = _resolve(system)
+            if err:
+                return err
+            return _batch.get_source_batch(adt, sys, objects, to_dir)
+        if not object_type or not name:
+            return "Error: object_type and name are required"
         if to_file:
             if start_line is not None or end_line is not None:
                 return "Error: start_line/end_line cannot be used with to_file"
@@ -251,20 +295,35 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                                   name, function_group)
         if src.startswith("Error:"):
             return src
+        if (not full and not section and start_line is None
+                and end_line is None and len(src) > LARGE_SOURCE_CHARS):
+            return large_source_reply(object_type, name, src)
         return slice_lines(src, start_line, end_line)
 
     @tool("get_object_info")
-    def get_object_info(system: str, object_type: str, name: str,
+    def get_object_info(system: str, object_type: str | None = None,
+                        name: str | None = None,
                         function_group: str | None = None,
-                        hashes: bool = False) -> str:
+                        hashes: bool = False,
+                        objects: list[dict | str] | None = None) -> str:
         """A few lines about one object, no source: package, description,
         active/inactive, last changed at+by, created, and per-include changes
         for a CLAS. Use it to find an object's package or to see whether
         someone changed it in ADT. hashes=True also reads the source and
-        shows the hash per part, comparable with the to_file sidecar."""
+        shows the hash per part, comparable with the to_file sidecar.
+        Several objects: objects=[{"type":"DDLS","name":"ZI_A"},...] (max 50)
+        gives one line each (package, active/inactive, last change, or
+        "not found"). Use it to check which names already exist."""
         sys, err = _resolve(system)
         if err:
             return err
+        if objects:
+            if object_type or name or hashes or function_group:
+                return ("Error: with objects pass only objects (give "
+                        "function_group inside each object)")
+            return _batch.get_object_info_batch(adt, sys, objects)
+        if not object_type or not name:
+            return "Error: object_type and name are required"
         return adt.get_object_info(sys, object_type, name, function_group,
                                    hashes)
 
@@ -288,16 +347,27 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         return "\n".join(lines)
 
     @tool("list_package")
-    def list_package(system: str, package: str, recursive: bool = False) -> str:
+    def list_package(system: str, package: str, recursive: bool = False,
+                     max_results: int = 300) -> str:
         """List objects and subpackages inside an ABAP package.
 
         Returns one object per line: TYPE NAME — description [uri].
-        Set recursive=true to descend into subpackages.
+        Set recursive=true to descend into subpackages. At most max_results
+        lines (default 300) are returned; the reply says how many more exist.
+        An unknown package is an error; an empty one says it is empty.
         """
         sys, err = _resolve(system)
         if err:
             return err
-        return _fmt_objects(adt.list_package(sys, package, recursive))
+        objs = adt.list_package(sys, package, recursive)
+        if isinstance(objs, list) and not objs:
+            return f"(package {package.upper()} exists but is empty)"
+        if isinstance(objs, list) and len(objs) > max_results > 0:
+            more = len(objs) - max_results
+            return (_fmt_objects(objs[:max_results])
+                    + f"\n... {more} more not shown ({len(objs)} in all); "
+                      f"list a subpackage, or raise max_results")
+        return _fmt_objects(objs)
 
     @tool("search_objects")
     def search_objects(system: str, query: str, max_results: int = 20) -> str:
@@ -349,15 +419,21 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                                      start_line, end_line)
 
     @tool("get_object_structure")
-    def get_object_structure(system: str, class_name: str) -> str:
+    def get_object_structure(system: str, class_name: str | None = None,
+                             class_names: list[str] | None = None) -> str:
         """Outline of a class: CLASS blocks and methods with line ranges, for main and local includes.
 
         Call this before reading a large class, then fetch only what you need
-        with get_class_method_source or a line range.
+        with get_class_method_source or a line range. Pass class_names=[...]
+        (max 50) instead of class_name for several classes at once.
         """
         sys, err = _resolve(system)
         if err:
             return err
+        if bool(class_name) == bool(class_names):
+            return "Error: pass exactly one of class_name or class_names"
+        if class_names:
+            return _batch.class_outline_batch(adt, sys, class_names)
         return adt.class_outline(sys, class_name)
 
     @tool("get_package_source")
@@ -414,13 +490,18 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("compare_source")
     def compare_source(system: str, object_type: str, name: str,
                        version_uri: str, against: str = "current",
-                       function_group: str | None = None) -> str:
-        """Unified diff between a past version and another version (default: current)."""
+                       function_group: str | None = None,
+                       include: str | None = None) -> str:
+        """Unified diff between a past version and another version (default: current).
+
+        include (CLAS): compare that class include (definitions/implementations/
+        macros/testclasses); take version_uri from get_revisions(include=...).
+        """
         sys, err = _resolve(system)
         if err:
             return err
         return adt.compare_source(sys, object_type, name, version_uri,
-                                  against, function_group)
+                                  against, function_group, include)
 
     @tool("find_references")
     def find_references(system: str, object_uri: str, line: int = 0,
@@ -488,12 +569,20 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             lambda: keeper.call(system, work))
 
     @tool("data_preview")
-    def data_preview(system: str, query: str, max_rows: int = 100) -> str:
-        """Preview data of a CDS entity or Open SQL SELECT. query = entity name (→ SELECT * FROM it) or a full SELECT. Returns a column/row table."""
+    def data_preview(system: str, query: str, max_rows: int = 5,
+                     privileged: bool = True) -> str:
+        """Preview data of a CDS entity or Open SQL SELECT. query = entity name (→ SELECT * FROM it) or a full SELECT. Returns a column/row table.
+
+        Returns 5 rows by default; pass max_rows for more (the reply shows the
+        total). privileged=True (default) adds WITH PRIVILEGED ACCESS after the
+        FROM source for you, so access control does not filter rows; do not
+        write the flag yourself. Pass privileged=False to test authorizations.
+        A long query is wrapped into lines under 250 chars for you.
+        """
         sys, err = _resolve(system)
         if err:
             return err
-        return adt.data_preview(sys, query, max_rows)
+        return adt.data_preview(sys, query, max_rows, privileged)
 
     @tool("data_preview_batch")
     async def data_preview_batch(system: str, out_dir: str | None = None,
@@ -501,7 +590,8 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                                  queries: list[dict] | None = None,
                                  output: str = "table",
                                  overwrite: bool = False,
-                                 stop_on_error: bool = False) -> str:
+                                 stop_on_error: bool = False,
+                                 privileged: bool = True) -> str:
         """Run many data previews in one call (read-only); results go to evidence files, the reply is a short summary.
 
         Pass queries inline or file = absolute path of {"queries": [...]}.
@@ -511,13 +601,17 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         out_dir = absolute folder, needed when a query has out. overwrite=False
         refuses an existing out file. output: table | json | both. Max 200
         queries; they run in parallel unless stop_on_error.
+        privileged=True (default) adds WITH PRIVILEGED ACCESS after the FROM
+        source of each query (do not write it yourself); a query may set its
+        own "privileged". Use false to test authorizations.
         """
         def work():
             sys, err = _resolve(system)
             if err:
                 return err
             return _data_preview_batch(adt, sys, file, out_dir, queries,
-                                       output, overwrite, stop_on_error)
+                                       output, overwrite, stop_on_error,
+                                       privileged=privileged)
         # Up to 200 SAP reads: keep them off the event loop.
         return await anyio.to_thread.run_sync(
             lambda: keeper.call(system, work))
@@ -611,12 +705,26 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         return adt.pretty_print(sys, source)
 
     @tool("api_release_state")
-    def api_release_state(system: str, object_type: str, name: str,
-                          function_group: str | None = None) -> str:
-        """Check if an object is released for ABAP Cloud (Clean Core C0–C4 contracts). Types CLAS/INTF/DDLS/TABL/... ; FUGR needs function_group."""
+    def api_release_state(system: str, object_type: str | None = None,
+                          name: str | None = None,
+                          function_group: str | None = None,
+                          objects: list[dict | str] | None = None) -> str:
+        """Check if an object is released for ABAP Cloud (Clean Core C0–C4 contracts). Types CLAS/INTF/DDLS/TABL/... ; FUGR needs function_group.
+
+        Several objects: objects=[{"type":"DDLS","name":"I_CUSTOMER"},...]
+        (max 50) gives one line each, e.g. "I_CUSTOMER DDLS RELEASED C1";
+        only an unreleased object adds its successors.
+        """
         sys, err = _resolve(system)
         if err:
             return err
+        if objects:
+            if object_type or name or function_group:
+                return ("Error: with objects pass only objects (give "
+                        "function_group inside each object)")
+            return _batch.api_release_state_batch(adt, sys, objects)
+        if not object_type or not name:
+            return "Error: object_type and name are required"
         return adt.api_release_state(sys, object_type, name, function_group)
 
     @tool("get_context")
@@ -637,8 +745,10 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         sys, err = _resolve(system)
         if err:
             return err
-        return adt.update_source(sys, object_type, name, source, transport,
-                                 function_group, activate)
+        return with_result("update_source", f"{object_type.upper()} "
+                           f"{name.upper()}", adt.update_source(
+                               sys, object_type, name, source, transport,
+                               function_group, activate))
 
     @tool("update_class_include")
     def update_class_include(system: str, class_name: str, include: str,
@@ -648,17 +758,48 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         sys, err = _resolve(system)
         if err:
             return err
-        return adt.update_class_include(sys, class_name, include, source,
-                                        transport, activate)
+        return with_result("update_class_include", f"CLAS {class_name.upper()} "
+                           f"{include.lower()}", adt.update_class_include(
+                               sys, class_name, include, source, transport,
+                               activate))
 
     @tool("activate")
-    def activate(system: str, object_type: str, name: str,
-                 function_group: str | None = None) -> str:
-        """Activate an object (write — requires allow_write)."""
-        sys, err = _resolve(system)
-        if err:
-            return err
-        return adt.activate(sys, object_type, name, function_group)
+    async def activate(system: str, object_type: str | None = None,
+                       name: str | None = None,
+                       function_group: str | None = None,
+                       objects: list[dict | str] | None = None) -> str:
+        """Activate an object (write — requires allow_write).
+
+        Several objects in ONE activation (so SAP resolves their
+        dependencies): objects=[{"type":"DDLS","name":"ZI_A"},...] (max 50).
+        The last line is RESULT_JSON {ok, status, ...}.
+        """
+        def work():
+            sys, err = _resolve(system)
+            if err:
+                return err
+            if objects:
+                if object_type or name or function_group:
+                    return ("Error: with objects pass only objects (give "
+                            "function_group inside each object)")
+                items = _batch.parse_objects(objects)
+                if isinstance(items, str):
+                    return items
+                if not sys.allow_write:
+                    return check_write(sys, "")
+                res = adt.activate_many(sys, [
+                    (i["type"], i["name"], i["function_group"])
+                    for i in items])
+                return with_result("activate", ", ".join(
+                    f"{i['type']} {i['name'].upper()}" for i in items), res)
+            if not object_type or not name:
+                return "Error: object_type and name are required"
+            return with_result("activate", f"{object_type.upper()} "
+                               f"{name.upper()}", adt.activate(
+                                   sys, object_type, name, function_group))
+        # An activation can wait minutes: keep it off the event loop.
+        return await anyio.to_thread.run_sync(
+            lambda: keeper.call(system, work))
 
     @tool("create_object")
     def create_object(system: str, object_type: str, name: str, package: str,
@@ -675,11 +816,11 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                                  binding_version)
 
     @tool("push_local")
-    def push_local(system: str, dir: str, mode: str,
-                   phase: int | None = None,
-                   objects: list[str] | None = None,
-                   transport: str | None = None,
-                   max_errors: int = 10, output: str = "both") -> str:
+    async def push_local(system: str, dir: str, mode: str,
+                         phase: int | None = None,
+                         objects: list[str] | None = None,
+                         transport: str | None = None,
+                         max_errors: int = 10, output: str = "both") -> str:
         """Push a local case folder to SAP (dir = absolute path holding manifest.json).
 
         mode: sync = create missing objects, write changed files INACTIVE, check.
@@ -692,6 +833,11 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         checked clean and nothing changed since, and refused when a class has
         inactive changes in parts not in the manifest (purpose "ut": in any
         part but testclasses, except friend declarations);
+        deploy = sync, then activate, then run_unit_tests for each CLAS that
+        has a testclasses file, all in one reply (phase or objects). Stops at
+        the first failing step: a check error means nothing is activated, an
+        activation error means no tests run. Same refusals as sync/activate;
+        a failing test leaves the code active. Prefer it to three calls;
         status = per file: same / local_changed / sap_changed / both_changed /
         differs / missing, plus extra_on_sap for a class include that has
         code on SAP but is not in the manifest; also active state, package,
@@ -705,11 +851,16 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         Pass exactly one of phase or objects ["TYPE:NAME"] for the other
         modes. Never prints source; last line is RESULT_JSON.
         """
-        sys, err = _resolve(system)
-        if err:
-            return err
-        return _push_local(adt, sys, dir, mode, phase, objects, transport,
-                           max_errors, output)
+        def work():
+            sys, err = _resolve(system)
+            if err:
+                return err
+            return _push_local(adt, sys, dir, mode, phase, objects, transport,
+                               max_errors, output)
+        # deploy can run for minutes (activation, unit tests): keep it off
+        # the event loop so other tools stay responsive.
+        return await anyio.to_thread.run_sync(
+            lambda: keeper.call(system, work))
 
     @tool("clone_package")
     def clone_package(system: str, source_package: str, target_package: str,

@@ -200,6 +200,53 @@ run_unit_tests(system, "CLAS", name, test_class="ltc_job_logic", method="t26_*",
 - `timeout` is in seconds (default 300, 10–3600). A run that times out on
   our side may still finish on SAP.
 
+## Several objects in one call
+
+Max 50 objects per call, run in parallel. One bad object never fails the
+rest. Each object is `{"type": "DDLS", "name": "I_CUSTOMER"}`
+(`function_group` for FUGR) or the string `"DDLS I_CUSTOMER"`.
+
+```
+api_release_state(system, objects=[...])
+  I_CUSTOMER DDLS RELEASED C1
+  ZOLD DDLS NOT RELEASED (state: NOT_RELEASED)
+    successors: I_NEW          (only for an unreleased object)
+
+get_object_info(system, objects=[...])
+  CLAS ZCL_X package=ZPKG active changed=2026-10-02 10:24 by CB2
+  CLAS ZCL_NO not found       (replaces a chain of search_objects)
+
+get_source(system, objects=[...], to_dir="C:\\abs\\folder")
+  one file per object (zi_a.ddls.asddls, zcl_x.clas.abap, ...) and the
+  file list + outline per object, like get_source with to_file.
+
+get_object_structure(system, class_names=["ZCL_A", "ZCL_B"])
+```
+
+The single-object form of each tool is unchanged. `activate(system,
+objects=[...])` activates several objects in one activation.
+
+## Limits and error reporting
+
+- `data_preview` returns 5 rows by default (`max_rows` for more). A query
+  over 250 characters is wrapped into lines automatically; SAP cuts a line at
+  255 characters, which used to break the statement.
+- `get_source` over 20000 characters returns the size and an outline instead;
+  read a part (`get_class_method_source`, `start_line`/`end_line`) or pass
+  `full=true`. `list_package` returns at most `max_results` (300) lines.
+- `grep_package` and `get_package_source` say which sources could not be read.
+  "No matches" then comes with a warning that it is not proof; a dead session
+  is an `Error:` (the server logs in again and reruns).
+- Write errors show SAP's own message, not raw XML. `update_source` on a dead
+  session or a missing object says so.
+- `activate`, `update_source`, `update_class_include` end with
+  `RESULT_JSON {tool, object, ok, status}`; status is `activated`,
+  `activated_with_warnings`, `saved_not_activated` or `error`.
+- A class include that was never created reads as "does not exist yet; empty",
+  not an error. `list_package` tells an unknown package (error) from an empty
+  one. `push_local status` lists a missing local file as `local_missing`.
+  `compare_source` takes `include` to compare the same class include.
+
 ## Data preview in batches
 
 `data_preview_batch` runs up to 200 `data_preview` queries in one call
@@ -304,6 +351,18 @@ Modes:
   only differ in friend declarations (`CLASS ltc DEFINITION DEFERRED [FOR
   TESTING]`, `... LOCAL FRIENDS ltc`, a `FRIENDS ltc` clause); other changes
   are listed in the refusal.
+- `deploy` — `sync`, then `activate`, then ABAP Unit of every `CLAS` in the
+  scope that has a `testclasses` file, in one call and one reply
+  (`== 1 sync ==`, `== 2 activate ==`, `== 3 unit tests ==`, then a `SUMMARY
+  deploy` line). It stops at the first failing step:
+  - a check error in sync: nothing is activated, no tests run;
+  - an activation refusal or error: no tests run;
+  - a failing test: the code stays active (tests cannot undo it).
+
+  A clean class shows one summary line; a failing one lists its failed
+  methods. `RESULT_JSON` has `stopped` (`sync` / `activate` / `tests` /
+  null) plus `sync`, `activate` and `tests` per object. The refusals of
+  `sync` and `activate` apply unchanged.
 - `status` — compare each local file with SAP's current source by hash;
   writes nothing, prints no source. Per file: `same`, `local_changed`,
   `sap_changed`, `both_changed` (from `.push-state.json`), `differs` (never

@@ -50,9 +50,9 @@ def data_preview_batch(adt, system: System, file: str | None = None,
                        out_dir: str | None = None,
                        queries: list | None = None, output: str = "table",
                        overwrite: bool = False, stop_on_error: bool = False,
-                       now=None) -> str:
+                       now=None, privileged: bool = True) -> str:
     try:
-        batch = _Batch(file, out_dir, queries, output)
+        batch = _Batch(file, out_dir, queries, output, privileged)
     except BatchError as e:
         return f"Error: {e}"
     return batch.run(adt, system, bool(overwrite), bool(stop_on_error),
@@ -107,7 +107,7 @@ def _int(raw: dict, key: str, default: int, qid: str, low: int,
 
 
 class _Query:
-    def __init__(self, raw, root: Path | None):
+    def __init__(self, raw, root: Path | None, privileged: bool = True):
         if not isinstance(raw, dict):
             raise BatchError("every query must be a JSON object")
         self.id = raw.get("id")
@@ -119,6 +119,10 @@ class _Query:
         if not (_SELECT.match(self.sql) or _ENTITY.match(self.sql)):
             raise BatchError(f"query {self.id!r}: sql must be a SELECT or an "
                              f"entity name")
+        self.privileged = raw.get("privileged", privileged)
+        if not isinstance(self.privileged, bool):
+            raise BatchError(f"query {self.id!r}: privileged must be "
+                             f"true or false")
         self.max_rows = _int(raw, "max_rows", DEFAULT_MAX_ROWS, self.id, 1,
                              MAX_ROWS_LIMIT)
         self.return_rows = _int(raw, "return_rows", 0, self.id, 0,
@@ -157,7 +161,7 @@ def _inside(root: Path, rel: str, qid: str) -> Path:
 
 
 class _Batch:
-    def __init__(self, file, out_dir, queries, output):
+    def __init__(self, file, out_dir, queries, output, privileged=True):
         self.output = (output or "table").lower()
         if self.output not in OUTPUTS:
             raise BatchError(f"output must be one of {', '.join(OUTPUTS)}")
@@ -192,7 +196,7 @@ class _Batch:
             if self.root.exists() and not self.root.is_dir():
                 raise BatchError(f"out_dir is not a folder: {out_dir}")
         self.out_dir = str(self.root) if self.root else None
-        self.queries = [_Query(q, self.root) for q in queries]
+        self.queries = [_Query(q, self.root, privileged) for q in queries]
         ids, outs = {}, {}
         for q in self.queries:
             if q.id in ids:
@@ -219,7 +223,8 @@ class _Batch:
                 todo.append(q)
 
         def fetch(q):
-            res = adt.data_preview_rows(system, q.sql, q.max_rows)
+            res = adt.data_preview_rows(system, q.sql, q.max_rows,
+                                        q.privileged)
             if isinstance(res, dict):
                 res["total"] = total_rows(q.sql, q.max_rows, res)
             return res
