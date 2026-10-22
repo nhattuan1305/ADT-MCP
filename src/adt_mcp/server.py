@@ -893,9 +893,9 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     # system — run_class executes arbitrary ABAP on the tenant, which is a
     # bigger commitment than any single source write.
     #
-    # The flow is: debug_set_breakpoint → debug_listen → run_class →
-    # debug_poll → debug_attach → debug_stack / debug_variables / debug_step →
-    # debug_detach.
+    # The flow is: debug_set_breakpoint → debug_listen → run_class or
+    # run_http → debug_poll → debug_attach → debug_stack / debug_variables /
+    # debug_step → debug_detach.
     # ------------------------------------------------------------------
     debug_manager = DebugManager(DebugSessionPool())
     mcp.debug_manager = debug_manager  # type: ignore[attr-defined]
@@ -1023,8 +1023,8 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     async def debug_listen(system: str, seconds: int = 0) -> str:
         """Start waiting for a debuggee in the BACKGROUND; returns immediately.
 
-        Returning at once is the point: you must call run_class WHILE the
-        listener is waiting. Then call debug_poll to see whether it caught
+        Returning at once is the point: you must call run_class or run_http
+        WHILE the listener is waiting. Then call debug_poll to see whether it caught
         anything. seconds=0 uses the system's debug_listen_seconds.
         """
         def work():
@@ -1036,7 +1036,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             if failed:
                 return failed
             return (f"OK: listening on {sys.name} for up to {wait}s.\n"
-                    f"→ now call run_class, then debug_poll")
+                    f"→ now call run_class or run_http, then debug_poll")
         return await _in_thread(work)
 
     @tool("debug_poll")
@@ -1166,20 +1166,45 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                 sys, lambda s: _guarded(
                     lambda: dbg.run_class(s, name, timeout=limit)
                     or "(class finished with no output)"))
-            state = outcome["state"]
-            if state == "done":
-                return outcome["text"]
-            if state == "caught":
-                d = outcome["debuggee"]
-                return (f"caught: {name.upper()} stopped at line {d['line']}\n"
-                        f"{d['uri']}\n→ call debug_attach")
-            if state == "busy":
-                return f"Error: another run is still in flight on {sys.name}"
-            if state == "blocked":
-                return (f"Error: {sys.name} is still stopped at an earlier "
-                        f"debuggee — call debug_detach first")
-            return ("still running — call debug_poll to collect the output "
-                    "(or debug_poll to see whether it hit a breakpoint)")
+            return dbg.format_run(name.upper(), outcome, sys.name)
+        return await _in_thread(work)
+
+    @tool("run_http")
+    async def run_http(system: str, method: str, path: str, body: str = "",
+                       body_base64: str = "", content_type: str = "",
+                       accept: str = "*/*",
+                       headers: dict[str, str] | None = None) -> str:
+        """Send one HTTP request to the tenant, in the background like
+        run_class: for code only an HTTP request reaches. Needs allow_debug.
+        Anything but GET changes real data.
+
+        path is a path on the tenant, query included (sap-client is added):
+        - RAP behavior through the app's OData V4 service, e.g. an action:
+          POST /sap/opu/odata4/sap/<srvb>/srvd/sap/<srvd>/0001/<EntitySet>(<key>,IsActiveEntity=true)/SAP__self.<Action>
+          body="{}", content_type="application/json", headers={"If-Match": "*"}.
+          Determinations/validations run on the create/PATCH/Activate that
+          triggers them; entity set names are the aliases in the SRVD.
+        - a job class through the ZSRV_ADT_PLUGIN_EXEC_JOBCLASS service:
+          GET  /sap/bc/http/sap/zsrv_adt_plugin_exec_jobclass?classname=ZCL_X
+          returns the parameter JSON; POST the same path with it filled in as
+          body to run execute().
+        body_base64 sends binary, e.g. an XLSX PUT to …/Attachment.
+
+        Returns "HTTP <status> <type>" and the body, also on errors. If the
+        request stops at a breakpoint this reports 'caught' — call
+        debug_attach next.
+        """
+        def work():
+            sys, err = _debug_system(system)
+            if err:
+                return err
+            limit = debug_manager.exec_timeout(sys)
+            outcome = debug_manager.run_and_wait(
+                sys, lambda s: _guarded(lambda: dbg.run_http(
+                    s, method, path, body, body_base64, content_type, accept,
+                    headers, timeout=limit)))
+            return dbg.format_run(f"{method.upper()} {path[:80]}", outcome,
+                                  sys.name)
         return await _in_thread(work)
 
     @mcp.custom_route("/", methods=["GET"])

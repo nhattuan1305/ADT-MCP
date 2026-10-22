@@ -87,38 +87,394 @@ Add to `.mcp.json`:
 }
 ```
 
-## Tools
+## Tools — hướng dẫn dùng từng tool
 
-Read / navigate:
-- `list_systems`, `list_package`, `search_objects`, `get_object_info`
-  (package, active state, last change; no source)
-- `get_source`, `get_source_by_uri`, `get_class_method_source`,
-  `get_class_include`, `get_object_structure`, `get_package_source`
-  (`get_source` with `object_type=MSAG` returns message class texts)
-- `grep_package` (also scans class local includes), `find_references`
-  (where-used), `cds_dependencies`
-- `get_context` (object + compressed dependencies: CDS/BDEF/CLAS)
-- `get_revisions`, `get_revision_source`, `compare_source`
-- `syntax_check`, `run_unit_tests` (ABAP Unit; filter by test class/method,
-  own timeout), `data_preview` (CDS/SQL data), `data_preview_batch` (many
-  previews in one call, results written as evidence files)
-- `trace_start`, `trace_list`, `trace_analyze` (ABAP profiler: CPU hotspots + DB accesses)
-- `list_dumps`, `get_dump` (ST22 runtime dumps: liệt kê + đọc chi tiết để phân tích lỗi)
+Server có **53 tool**. Mọi tool (trừ `list_systems`, `check_connection`) nhận
+`system` = tên trong `list_systems`, ví dụ `"HAX-100"`. Ký hiệu dùng bên dưới:
 
-Write (gated by safety, see below):
-- `update_source`, `update_class_include`, `activate`
-- `create_object` (CLAS / INTF / DDLS / DDLX / BDEF / SRVD / SRVB / TABL)
-- `clone_package` (clone toàn bộ object của một package sang package đích, thêm suffix `_VN` + sửa tham chiếu chéo trong source; dry-run mặc định)
-- `push_local` (đẩy một thư mục source local lên SAP theo phase: sync / check / activate / status, xem mục dưới)
+- **[core]** — có cả khi chạy `ADT_MCP_TOOLS=core` (21 tool).
+- **[ghi]** — cần `allow_write: true` và package khớp `write_packages`
+  (xem [Write safety](#write-safety)).
+- **[debug]** — cần `allow_debug: true` (xem [Debugging](#debugging)).
+- Không ghi gì = chỉ đọc, không thay đổi SAP.
 
-Debug (gated by `allow_debug`, see below):
-- `debug_set_breakpoint`, `debug_delete_breakpoint`, `debug_clear_breakpoints`
-- `debug_listen`, `debug_poll`, `debug_stop_listener`
-- `debug_attach`, `debug_detach`
-- `debug_stack`, `debug_variables`, `debug_step`
-- `run_class` (IF_OO_ADT_CLASSRUN — Eclipse's F9)
+### Quy trình mẫu
 
-Cookie maintenance: `refresh_cookies_for`.
+| Việc cần làm | Gọi lần lượt |
+| --- | --- |
+| Hiểu một class lớn | `get_object_structure` → `get_class_method_source` (chỉ method cần) |
+| Tìm chỗ dùng / chỗ sinh lỗi | `search_objects` → `grep_package` → `find_references` |
+| Sửa code an toàn | `get_source(to_file=…)` → sửa → `syntax_check(source=…)` → `update_source` / `update_class_include` → `run_unit_tests` |
+| Sửa cả một case nhiều object | `push_local` (`status` → `sync` → `activate`, hoặc `deploy`) |
+| Lỗi runtime / OData | `list_dumps` → `get_dump`; lỗi gateway: `read_feed(feed="gateway_log")` |
+| Chậm | `trace_start` → chạy nghiệp vụ → `trace_list` → `trace_analyze` |
+| Kiểm tra dữ liệu | `data_preview` (ít) / `data_preview_batch` (nhiều, ghi file bằng chứng) |
+| Debug RAP / job | `debug_set_breakpoint` → `debug_listen` → `run_http` / `run_class` → `debug_attach` → `debug_variables` / `debug_step` → `debug_detach` |
+
+### 1. Hệ thống và kết nối
+
+#### `list_systems` [core]
+Liệt kê các system đã cấu hình (tên, URL, client, kiểu auth). Gọi đầu tiên để
+biết tên `system`.
+
+#### `check_connection` [core]
+Thử kết nối mọi system (giống nút Test trên web admin): có vào được ADT không,
+đăng nhập bằng user nào. Dùng khi nghi cookie hết hạn hoặc sai cấu hình.
+
+#### `refresh_cookies_for` [core]
+`refresh_cookies_for(system)` — đăng nhập headless để lấy cookie mới khi tool
+báo `session expired`. Chỉ cho system `auth: cookie` có lưu `username`/
+`password`; nếu không, đăng nhập lại từ web admin. Các tool đọc/ghi thường tự
+đăng nhập lại một lần trước khi báo lỗi.
+
+### 2. Tìm kiếm và điều hướng
+
+#### `search_objects` [core]
+`search_objects(system, query, max_results=20)` — tìm object theo tên, có `*`.
+Trả `TYPE NAME — mô tả [uri]`; `uri` dùng cho `get_source_by_uri`,
+`find_references`.
+```
+search_objects("HAX-100", "*MF901_01_VN*")
+```
+
+#### `list_package` [core]
+`list_package(system, package, recursive=False, max_results=300)` — object và
+package con trong một package. Package không tồn tại là lỗi; package rỗng thì
+báo rỗng.
+
+#### `get_object_info` [core]
+`get_object_info(system, object_type, name)` — package, mô tả, active/inactive,
+lần sửa cuối (giờ + user), từng include của CLAS. Không trả source.
+`hashes=True` thêm hash từng phần (so được với file `to_file`).
+`objects=[{"type":"CLAS","name":"ZCL_A"}, …]` (tối đa 50) để kiểm tra nhiều
+tên một lúc, ví dụ tên nào đã tồn tại.
+
+#### `find_references` [core]
+`find_references(system, object_uri, line=0, column=0)` — where-used.
+`object_uri` lấy từ `search_objects`/`list_package`; truyền `line`+`column`
+để tìm chỗ dùng một symbol ở vị trí đó.
+```
+find_references("HAX-100", "/sap/bc/adt/oo/interfaces/if_apj_rt_run")   # mọi job class
+```
+
+#### `cds_dependencies`
+`cds_dependencies(system, ddls_name)` — các nguồn phía trên của một CDS view
+(FROM / JOIN / ASSOCIATION / COMPOSITION), đọc từ source. Phía dưới (ai dùng
+view này) thì dùng `find_references`.
+
+#### `get_context` [core]
+`get_context(system, object_type, name, depth=1)` — source đầy đủ của object
+kèm phụ thuộc đã nén: DDLS đệ quy theo `depth`; BDEF kèm CDS và class
+implementation; CLAS kèm superclass và interface. Object Z được mở ra, object
+chuẩn SAP chỉ liệt kê tên.
+
+#### `api_release_state`
+`api_release_state(system, object_type, name)` — object có được release cho
+ABAP Cloud không (contract C0–C4). Object chưa release kèm danh sách object
+thay thế. Nhiều object: `objects=[…]` (tối đa 50), mỗi object một dòng.
+
+### 3. Đọc source
+
+#### `get_source` [core]
+`get_source(system, object_type, name, …)` — source của CLAS / PROG / INTF /
+INCL / FUGR / DDLS / DDLX / BDEF / SRVD / TABL / VIEW / STRU; `MSAG` trả text
+message class.
+- `start_line` / `end_line`: chỉ lấy một đoạn.
+- `section="public"` (CLAS/INTF): chỉ phần khai báo public, bỏ comment.
+- `to_file=<đường dẫn tuyệt đối>`: ghi ra file, chỉ trả danh sách file +
+  outline. CLAS ghi thêm các include (tên kiểu abapGit).
+- `objects=[…]` + `to_dir=<thư mục>`: nhiều object, mỗi object một file.
+- Source trên 20000 ký tự chỉ trả kích thước + outline; muốn lấy hết thì
+  `full=true` (tốn token).
+```
+get_source("HAX-100", "CLAS", "ZCL_MF901_01_VN", to_file="C:\\case\\ZCL_MF901_01_VN.clas.abap")
+get_source("HAX-100", "MSAG", "ZRAP_COM_99")
+```
+Xem thêm [Reading large classes](#reading-large-classes).
+
+#### `get_source_by_uri` [core]
+`get_source_by_uri(system, uri)` — source theo ADT uri lấy từ
+`search_objects`/`list_package`.
+
+#### `get_object_structure`
+`get_object_structure(system, class_name)` — outline class: các khối CLASS và
+method kèm khoảng dòng, cho main và các local include (`lhc_…`, `lsc_…`). Gọi
+trước khi đọc class lớn. Nhiều class: `class_names=[…]` (tối đa 50).
+
+#### `get_class_method_source`
+`get_class_method_source(system, class_name, method)` — một khối
+METHOD…ENDMETHOD, kể cả trong local class RAP. `methods=["a","b"]` lấy nhiều
+method một lần. Method interface viết `if_x~run`. Khi nhiều local class cùng
+có method đó, tool trả danh sách để chọn `local_class`.
+
+#### `get_class_include`
+`get_class_include(system, class_name, include, start_line, end_line)` —
+include `definitions` | `implementations` | `macros` | `testclasses`. Code RAP
+handler nằm trong `implementations`. Số dòng ở đây trùng với số dòng dùng cho
+breakpoint `include="implementations"`.
+
+#### `get_package_source`
+`get_package_source(system, package, max_objects=50)` — nối source mọi object
+trong package. Rất tốn token; thường `grep_package` là đủ.
+
+#### `grep_package` [core]
+`grep_package(system, package, pattern, ignore_case=False, max_objects=100)` —
+tìm regex trong source cả package, quét luôn local include của class. Kết quả
+`NAME:dòng: text` hoặc `NAME[include]:dòng: text`. "Không thấy" kèm cảnh báo
+nếu có source không đọc được.
+```
+grep_package("HAX-100", "ZRAP_IF_VI907_VN", "MODIFY ENTITIES|COMMIT ENTITIES", ignore_case=True)
+```
+
+### 4. Lịch sử phiên bản
+
+#### `get_revisions`
+`get_revisions(system, object_type, name, include=None)` — các phiên bản
+(PROG/CLAS/INTF/FUNC/INCL/DDLS/BDEF/SRVD). CLAS: truyền `include`; FUNC:
+truyền `function_group`.
+
+#### `get_revision_source`
+`get_revision_source(system, version_uri)` — source một phiên bản cũ
+(`version_uri` từ `get_revisions`).
+
+#### `compare_source`
+`compare_source(system, object_type, name, version_uri, against="current")` —
+diff giữa một phiên bản cũ và bản hiện tại (hoặc phiên bản khác). CLAS: truyền
+`include` giống lúc gọi `get_revisions`.
+
+### 5. Kiểm tra và test
+
+#### `syntax_check` [core]
+`syntax_check(system, object_type, name, source=None)` — check cú pháp, trả lỗi
++ warning. Truyền `source` để check code **chưa ghi** lên SAP; bỏ trống thì
+check bản active.
+
+#### `run_unit_tests` [core]
+`run_unit_tests(system, object_type, name, test_class, method, timeout=300)` —
+chạy ABAP Unit (CLAS/PROG/FUGR), trả pass/fail từng method. CLAS lọc được theo
+`test_class` / `method` (tên, `*` `?`, hoặc danh sách cách nhau dấu phẩy).
+Xem [Object info and unit test filters](#object-info-and-unit-test-filters).
+
+#### `pretty_print`
+`pretty_print(system, source)` — format source theo cài đặt pretty printer của
+system. Không ghi gì.
+
+### 6. Dữ liệu
+
+#### `data_preview` [core]
+`data_preview(system, query, max_rows=5, privileged=True)` — xem dữ liệu một
+CDS/bảng. `query` là tên entity hoặc một câu SELECT (một nguồn, không JOIN).
+Mặc định tự thêm `WITH PRIVILEGED ACCESS`; truyền `privileged=False` để thử
+phân quyền.
+```
+data_preview("HAX-100", "SELECT attachment_uuid, job_status FROM zm90101t_vn", max_rows=10)
+```
+
+#### `data_preview_batch` [core]
+Chạy tối đa 200 câu `data_preview` trong một lần gọi, ghi kết quả thành file
+bằng chứng trong `out_dir`, chỉ trả bản tóm tắt. Xem
+[Data preview in batches](#data-preview-in-batches).
+
+### 7. Hiệu năng và lỗi runtime
+
+#### `trace_start`
+`trace_start(system, process_type="http", max_executions=3, expires_minutes=60)`
+— bật ABAP profiler cho các lần chạy tiếp theo của user. `process_type`:
+`http` (Fiori/OData/`run_http`) | `dialog` | `batch`. Sau đó chạy nghiệp vụ.
+
+#### `trace_list`
+`trace_list(system, max_runs=20)` — các trace đã ghi (mới nhất trước), kèm
+tổng thời gian / ABAP / DB.
+
+#### `trace_analyze`
+`trace_analyze(system, trace_uri, top=15)` — phân tích một trace: chỗ tốn thời
+gian nhất và các lần truy cập DB (bảng, câu lệnh, số lần, có buffer không).
+
+#### `list_dumps`
+`list_dumps(system, from_date="", to_date="", max_dumps=50)` — dump ST22 mới
+nhất trước, mỗi dump kèm `uri`. Lọc ngày dạng `yyyyMMddHHmmss`.
+
+#### `get_dump`
+`get_dump(system, dump_uri)` — nội dung dump: phân tích lỗi, đoạn source, call
+stack.
+
+#### `list_feeds`
+`list_feeds(system)` — các feed giám sát hệ thống có (Gateway Error Log, System
+Messages, Runtime Errors, ATC…) kèm alias cho `read_feed`.
+
+#### `read_feed`
+`read_feed(system, feed, from_date, to_date, user, object, max=50)` — đọc một
+feed. `feed` là alias (`gateway_log` / `system_messages` / `dumps` /
+`event_log` / `uri_errors` / `atc` / `contract_violations`) hoặc một phần tiêu
+đề. Ngày dạng `yyyy-mm-dd`. Lỗi OData thường nằm ở `gateway_log`.
+
+### 8. Transport
+
+#### `list_transports`
+`list_transports(system)` — các transport đang mở của user: số, loại, trạng
+thái, mô tả. Số này truyền vào `transport` của tool ghi.
+
+#### `create_transport` [ghi]
+`create_transport(system, description)` — tạo workbench request mới, trả số
+request.
+
+### 9. Ghi lên SAP
+
+Tất cả đều **[ghi]**. Không có tool xoá.
+
+#### `create_object` [core] [ghi]
+`create_object(system, object_type, name, package, description, source,
+transport, service_definition, binding_version="V2")` — tạo CLAS / PROG / INTF
+/ DDLS / DDLX / DCLS / DTEL / DOMA / BDEF / SRVD / SRVB / TABL. Package phải có
+sẵn; package transportable cần `transport`. Có `source` thì ghi + activate
+luôn. SRVB cần `service_definition` (OData V4: `binding_version="V4"`).
+
+#### `update_source` [core] [ghi]
+`update_source(system, object_type, name, source, transport, activate=True)` —
+ghi đè source rồi activate. `activate=False` để activate sau (nhiều object một
+lần bằng `activate`). Dòng cuối là `RESULT_JSON`.
+
+#### `update_class_include` [core] [ghi]
+`update_class_include(system, class_name, include, source, transport,
+activate=True)` — ghi một include của class (`main` / `definitions` /
+`implementations` / `macros` / `testclasses`). Sửa logic RAP handler thì ghi
+`implementations`. Include chưa tồn tại (ví dụ `testclasses`) được tạo trước.
+
+#### `activate` [core] [ghi]
+`activate(system, object_type, name)` — activate một object. Nhiều object phụ
+thuộc nhau thì activate chung một lần: `objects=[…]` (tối đa 50).
+
+#### `push_local` [core] [ghi]
+`push_local(system, dir, mode, phase | objects)` — đẩy một thư mục case
+(`manifest.json` + file source) lên SAP theo mode `status` / `sync` / `check` /
+`activate` / `deploy` / `accept_sap`. Chặn ghi đè thay đổi của người khác trên
+SAP. Xem [Pushing a local case folder](#pushing-a-local-case-folder).
+
+#### `clone_package` [core] [ghi]
+`clone_package(system, source_package, target_package, target_system=None,
+suffix="_VN", dry_run=True, transport)` — clone mọi object sang package đích
+(phải có sẵn), thêm suffix vào tên và sửa tham chiếu chéo trong source.
+`dry_run=True` (mặc định) chỉ in kế hoạch. DTEL/DOMA chỉ tạo khung.
+
+### 10. Debug và chạy code
+
+Tất cả đều **[debug]**. Thứ tự và giới hạn chung: xem [Debugging](#debugging).
+Ví dụ dưới đây đã chạy thật trên HAX-100.
+
+#### `debug_set_breakpoint`
+`debug_set_breakpoint(system, object_type, name, line | statement, occurrence=1,
+condition="", include="")` — đặt external breakpoint (theo user ABAP).
+- `statement="…"`: server lấy dòng **đầu tiên** chứa chuỗi đó (bỏ qua comment)
+  và báo dòng đã chọn. Chọn chuỗi chỉ có ở dòng cần dừng; tên method thường
+  khớp nhầm dòng `METHODS` ở phần DEFINITION. `occurrence=2` lấy dòng khớp thứ
+  hai.
+- `include="implementations"`: bắt buộc cho code RAP handler (`lhc_…`/`lsc_…`).
+- `condition`: biểu thức ABAP, chỉ dừng khi đúng, ví dụ
+  `condition="lds_head-tempdocno = '2'"`.
+- **Giới hạn đã gặp:** đặt 2 breakpoint liên tiếp thì chỉ cái đặt sau cùng
+  dừng. Mỗi lần chỉ đặt 1 breakpoint, rồi đi tiếp bằng
+  `debug_step(stepRunToLine)`.
+```
+debug_set_breakpoint("HAX-100", "CLAS", "ZBP_I_MF901_01_VN",
+                     include="implementations", statement="CHECK ldt_create IS NOT INITIAL")
+debug_set_breakpoint("HAX-100", "CLAS", "ZCL_MF901_01_VN", line=1440,
+                     condition="lds_head-tempdocno = '2'")
+```
+
+#### `debug_delete_breakpoint`
+`debug_delete_breakpoint(system, breakpoint_id)` — xoá một breakpoint theo id
+mà `debug_set_breakpoint` trả về.
+
+#### `debug_clear_breakpoints`
+`debug_clear_breakpoints(system)` — xoá mọi breakpoint server này đã đặt. Gọi
+sau mỗi phiên debug. Breakpoint đặt từ Eclipse không bị ảnh hưởng.
+
+#### `debug_listen`
+`debug_listen(system, seconds=0)` — bắt đầu chờ debuggee ở background và trả về
+ngay. **Phải gọi trước** khi chạy code. `seconds=0` dùng
+`debug_listen_seconds` của system.
+
+#### `debug_poll`
+`debug_poll(system)` — trạng thái: `idle` / `listening` / `caught` / `attached`
+/ `timeout` / `error`. Dùng khi code do người khác hoặc tiến trình nền chạy (bấm
+trên Fiori, bgPF, task song song): gọi đến khi thấy `caught`.
+
+#### `debug_stop_listener`
+`debug_stop_listener(system)` — dừng listener mà không thả debuggee đang
+attach.
+
+#### `debug_attach`
+`debug_attach(system)` — attach vào debuggee đã `caught`. Sau đó mới đọc stack,
+biến, step được.
+
+#### `debug_stack`
+`debug_stack(system)` — call stack tại điểm dừng. Cho biết request đến từ đâu,
+ví dụ OData `UPDATE_ENTITY`, saver RAP, hay `RS_ABAP_PARALLEL` (task song song).
+
+#### `debug_variables`
+`debug_variables(system, names)` — giá trị biến tại điểm dừng. Phải đưa tên;
+không có lệnh liệt kê biến trong scope. Hỗ trợ đường dẫn:
+- `LDS_HEADER-FILENAME` (field), `LDT_ROWS` (bảng → số dòng × cột),
+  `LDT_CREATE[1]-%TARGET` (dòng thứ n),
+- `LO->ATTR`, `LO->IF_X~ATTR` (thuộc tính object, kể cả qua interface).
+```
+debug_variables("HAX-100", ["LDS_REPORTED-PURCHASEORDERITEM[1]-%MSG->IF_T100_MESSAGE~T100KEY-MSGID",
+                            "LDS_REPORTED-PURCHASEORDERITEM[1]-%MSG->IF_T100_DYN_MSG~MSGV1"])
+```
+
+#### `debug_step`
+`debug_step(system, step_type="stepOver", target_uri="")` — `stepInto` /
+`stepOver` / `stepReturn` / `stepContinue` / `stepRunToLine` / `stepJumpToLine`;
+trả call stack mới. Hai kiểu sau cần `target_uri`:
+- class: `/sap/bc/adt/oo/classes/<class>/source/main#start=<dòng>`
+- RAP handler: `/sap/bc/adt/oo/classes/<class>/includes/implementations#start=<dòng>`
+
+#### `debug_detach`
+`debug_detach(system)` — thả debuggee cho chạy tiếp đến hết, xoá trạng thái phiên.
+Trả luôn kết quả của `run_class`/`run_http` đang chờ (ví dụ `HTTP 204`).
+
+#### `run_class`
+`run_class(system, name)` — chạy class `IF_OO_ADT_CLASSRUN` (F9 trong Eclipse),
+trả console output. Chạy nền: dừng ở breakpoint thì báo `caught`.
+
+#### `run_http`
+`run_http(system, method, path, body, body_base64, content_type, accept,
+headers)` — gửi một HTTP request tới chính tenant đó, chạy nền như `run_class`.
+Dùng để chạy code chỉ HTTP mới tới được: RAP behavior qua OData, job class qua
+service `ZSRV_ADT_PLUGIN_EXEC_JOBCLASS`, service HTTP tự viết.
+- `path` là path trên tenant (bắt đầu bằng `/`), giữ nguyên query; tự thêm
+  `sap-client`.
+- Trả `HTTP <status> <content-type>` + body, kể cả khi lỗi 4xx/5xx.
+- CSRF token tự xử lý. `headers` thêm được `If-Match`, `Content-Disposition`…
+  (không đặt được `Cookie`, `Authorization`, `X-CSRF-Token`).
+- `body_base64` để gửi file nhị phân (XLSX…).
+- **Mọi method khác GET đều thay đổi dữ liệu thật.** Khi chỉ cần kiểm tra,
+  dùng GET.
+
+RAP (OData V4 draft) — đường dẫn gốc
+`/sap/opu/odata4/sap/<srvb>/srvd/sap/<srvd>/0001/`, entity set là alias trong
+SRVD:
+
+| Việc | Request | Handler chạy |
+| --- | --- | --- |
+| Đọc | `GET <Set>?$top=2&$select=…` | `get_instance_features`, read |
+| Tạo draft | `POST <Set>`, `body="{}"` | create, determination on modify (nếu có field) |
+| Upload file | `PUT <Set>(<key>,IsActiveEntity=false)/<Field>`, `body_base64`, `Content-Type`, header `Content-Disposition: inline; filename="x.xlsx"`, `If-Match: *` | determination on modify theo field đó |
+| Gọi action | `POST <Set>(<key>,IsActiveEntity=true)/SAP__self.<Action>`, `body="{}"`, `If-Match: *` | action |
+| Save | `POST <Set>(<key>,IsActiveEntity=false)/SAP__self.Activate`, `If-Match: *` | validation, determination on save, saver (`save_modified`) |
+| Đếm con | `GET <Set>(<key>,IsActiveEntity=false)/_items/$count` | — |
+
+Job class (dùng GET để kiểm tra, POST mới chạy `execute()`):
+```
+run_http("HAX-100", "GET", "/sap/bc/http/sap/zsrv_adt_plugin_exec_jobclass?classname=ZCJ_VI907_01_VN")
+  → HTTP 200 text/html  {"P_IFID":""}          # JSON tham số mẫu
+run_http("HAX-100", "POST", "/sap/bc/http/sap/zsrv_adt_plugin_exec_jobclass?classname=ZCJ_VI907_01_VN",
+         body='{"P_IFID":"…"}')                 # chạy execute() thật
+```
+
+Code chạy qua bgPF hoặc `cl_abap_parallel` vẫn bắt được: đặt breakpoint trong
+code đó, `debug_listen`, gửi request kích hoạt (ví dụ `Activate`), rồi
+`debug_poll` đến khi `caught`. Mỗi lần chỉ giữ một debuggee.
 
 ## Reading large classes
 
@@ -418,7 +774,7 @@ The flow, in order:
 ```
 debug_set_breakpoint  → statement="…" lets the server find the executable line
 debug_listen          → returns at once; the listener runs in the background
-run_class             → run the code WHILE the listener waits
+run_class / run_http  → run the code WHILE the listener waits
 debug_poll            → state: listening → caught
 debug_attach
 debug_stack / debug_variables / debug_step
@@ -472,6 +828,37 @@ spins and can hit its own gateway timeout — detach promptly. Leaving a
 breakpoint armed with no listener is not dangerous, though: measured on the
 tenant, the code simply runs straight through.
 
+### Without the browser: `run_http` (RAP behavior, job classes)
+
+`run_http` sends the request yourself, from the exec channel, in the background
+like `run_class` — so a breakpoint reports `caught` the same way. Everything a
+behavior pool does is reached through its OData service: actions directly,
+determinations and validations through the create / PATCH / `Activate` that
+triggers them.
+
+```
+debug_set_breakpoint  NKK-080 CLAS ZBP_I_MF904_02 include="implementations" statement="…"
+debug_listen          NKK-080
+run_http              NKK-080 POST "/sap/opu/odata4/sap/zsb_u4_mf904_01/srvd/sap/zsd_mf904_01/0001/ImportHistoryHeader(AttachmentUUID=…,IsActiveEntity=true)/SAP__self.Post"
+                      body="{}" content_type="application/json" headers={"If-Match": "*"}
+debug_poll / debug_attach / …
+```
+
+Job classes run through the `ZSRV_ADT_PLUGIN_EXEC_JOBCLASS` HTTP service
+(package `ZRAP_ADT_PLUGIN_VN`), which calls `execute()` inside the request:
+
+```
+run_http  NKK-080 GET  "/sap/bc/http/sap/zsrv_adt_plugin_exec_jobclass?classname=ZCL_X"   → parameter JSON
+run_http  NKK-080 POST "/sap/bc/http/sap/zsrv_adt_plugin_exec_jobclass?classname=ZCL_X"  body=<that JSON, filled in>
+```
+
+`execute()` then runs in a dialog request, not in an application job: code that
+reads its job context (`cl_apj_rt_api`, `sy-batch`) behaves differently.
+
+Anything but GET changes real data — an `Activate` that creates purchase orders
+creates them. Code started through `cl_abap_parallel`, bgPF or events runs in
+its own session: it is a separate debuggee, and only one is held at a time.
+
 ### Cost on cloud
 
 The ABAP session *is* the `SAP_SESSIONID` cookie, so the debugger's isolated
@@ -491,14 +878,16 @@ IDE breakpoints are never touched.
 Writes are **off by default**. Per system in `systems.json`:
 - `allow_write: true` — required to enable any create/update.
 - `write_packages: ["Z*", "$TMP"]` — target package must match (default).
+- `write_objects: ["ZCL_MF901_*", "ZBP_I_MF901_*"]` — optional: the object
+  name must also match one pattern. Left out = no object-level restriction.
 
 Delete is intentionally **not** supported.
 
 ## Token economy
 
 Tool schemas are sent to the model on every turn. Set `ADT_MCP_TOOLS=core`
-to expose only the essential ~16 tools (smaller schema); default `full`
-exposes all 29. Descriptions are kept terse.
+to expose only the 21 tools marked **[core]** above (smaller schema); default
+`full` exposes all 53, including the debugger. Descriptions are kept terse.
 
 ```bash
 ADT_MCP_TOOLS=core python -m adt_mcp

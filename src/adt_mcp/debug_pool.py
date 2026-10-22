@@ -28,8 +28,9 @@ Channels:
 """
 import json
 import os
+import re
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 
@@ -146,17 +147,20 @@ class DebugSession:
 
     # --- CSRF ---
 
-    def _fetch_token(self, action: str) -> str:
+    def _fetch_token(self, action: str, path: str = DISCOVERY) -> str:
         """Fetch a CSRF token. Call while holding _token_lock.
 
         Note it goes out with no session-type header: sending ``stateless`` here
         would kill the very debug session the following POST belongs to.
+
+        `path` is where to ask. ADT's token is not guaranteed to be accepted by
+        an OData or HTTP service, so run_http retries with one from there.
         """
+        accept = "application/atomsvc+xml" if path == DISCOVERY else "*/*"
         try:
             resp = self._client.get(
-                DISCOVERY, params=self._params(None),
-                headers={"X-CSRF-Token": "fetch",
-                         "Accept": "application/atomsvc+xml"})
+                path, params=self._params(None),
+                headers={"X-CSRF-Token": "fetch", "Accept": accept})
         except httpx.HTTPError as e:
             raise DebugError(0, f"could not fetch CSRF token: {e}",
                              self.system.name, action) from e
@@ -189,18 +193,29 @@ class DebugSession:
                 content_type: str | None = None,
                 stateful: bool | None = None, params: dict | None = None,
                 action: str = "", check: bool = True,
-                timeout: float | None = None) -> httpx.Response:
+                timeout: float | None = None, headers: dict | None = None,
+                token_path: str = DISCOVERY) -> httpx.Response:
         needs_token = method.upper() not in ("GET", "HEAD")
         with self._token_lock:
             token = (self._token or self._fetch_token(action)) if needs_token else None
         content = body.encode("utf-8") if isinstance(body, str) else body
+        url, query = path, self._params(params)
+        if "?" in path:
+            # httpx REPLACES a query in the url with `params`. Append ours to
+            # it raw instead: re-encoding the caller's query would turn an
+            # OData '+01:00' into ' 01:00'.
+            own = path.split("?", 1)[1]
+            query = {k: v for k, v in query.items()
+                     if not re.search(rf"(^|&){re.escape(k)}=", own)}
+            url, query = (f"{path}&{urlencode(query)}" if query else path), None
 
         def send(tok):
             kw = {"timeout": timeout} if timeout is not None else {}
-            return self._client.request(
-                method, path, params=self._params(params),
-                headers=self._headers(accept, content_type, stateful, tok),
-                content=content, **kw)
+            # Ours win over the caller's, case-insensitively.
+            sent = httpx.Headers(headers or {})
+            sent.update(self._headers(accept, content_type, stateful, tok))
+            return self._client.request(method, url, params=query,
+                                        headers=sent, content=content, **kw)
 
         try:
             resp = send(token)
@@ -208,7 +223,7 @@ class DebugSession:
                     resp.headers.get("x-csrf-token", "").lower() == "required":
                 with self._token_lock:
                     self._token = ""
-                    fresh = self._fetch_token(action)
+                    fresh = self._fetch_token(action, token_path)
                 resp = send(fresh)
         except httpx.HTTPError as e:
             raise DebugError(0, str(e), self.system.name, action) from e

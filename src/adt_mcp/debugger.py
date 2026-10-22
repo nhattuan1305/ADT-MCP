@@ -10,6 +10,7 @@ and ``runToLineAndJumpToLine``.
 Every call after the listener must be ``stateful=True``. Without it the server
 has no debug session to talk about and answers 404 ``noSessionAttached``.
 """
+import base64
 import hashlib
 import re
 import urllib.parse
@@ -523,6 +524,90 @@ def run_class(session: DebugSession, name: str,
     return text
 
 
+HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
+
+# They carry or steer the ABAP session of this channel; a caller setting them
+# could hijack or kill it.
+_RESERVED_HEADERS = ("cookie", "authorization", "x-csrf-token",
+                     "x-sap-adt-sessiontype")
+
+# An OData collection or an HTML error page can run to megabytes, all of it
+# landing in the agent's context.
+HTTP_BODY_LIMIT = 20000
+
+_TEXT_TYPES = ("text", "json", "xml", "javascript")
+
+# The CSRF retry asks the service root, not the request path: a GET on an
+# action URL is an error, and an error is not guaranteed to carry a token.
+_SERVICE_ROOT = re.compile(
+    r"^(/sap/opu/odata4/.+?/\d{4}/|/sap/opu/odata/[^/]+/[^/?]+/)",
+    re.IGNORECASE)
+
+
+def _token_path(path: str) -> str:
+    m = _SERVICE_ROOT.match(path)
+    return m.group(1) if m else path.split("?", 1)[0]
+
+
+def run_http(session: DebugSession, method: str, path: str, body: str = "",
+             body_base64: str = "", content_type: str = "",
+             accept: str = "*/*", headers: dict | None = None,
+             timeout: float | None = None) -> str:
+    """Send one request to the tenant; return status, content type and body.
+
+    For code only an HTTP request reaches: RAP behavior through the app's
+    OData service, a job class through ZSRV_ADT_PLUGIN_EXEC_JOBCLASS. An error
+    status is returned, not raised — the OData error or the ABAP error page is
+    exactly what the caller needs to read.
+    """
+    verb = (method or "").strip().upper()
+    if verb not in HTTP_METHODS:
+        raise ValueError(f"invalid method {method!r} "
+                         f"(valid: {', '.join(HTTP_METHODS)})")
+    target = (path or "").strip()
+    # A full or protocol-relative URL would take this session's cookies to
+    # another host.
+    if not target.startswith("/") or target.startswith("//"):
+        raise ValueError(f"path must be a path on the tenant starting with "
+                         f"'/', got {path!r}")
+    extra = dict(headers or {})
+    reserved = [k for k in extra if k.strip().lower() in _RESERVED_HEADERS]
+    if reserved:
+        raise ValueError(f"header {reserved[0]!r} is managed by the server")
+    if body and body_base64:
+        raise ValueError("pass body or body_base64, not both")
+    try:
+        content = (base64.b64decode(body_base64, validate=True) if body_base64
+                   else body or None)
+    except ValueError as e:
+        raise ValueError(f"body_base64 is not valid base64: {e}") from e
+
+    action = f"{verb} {target[:60]}"
+    resp = session.request(verb, target, accept=accept or "*/*", body=content,
+                           content_type=content_type or None, headers=extra,
+                           token_path=_token_path(target), action=action,
+                           check=False, timeout=timeout)
+    # Not is_login_page: it takes any text/html for a login page, and the job
+    # service answers text/html.
+    if 300 <= resp.status_code < 400 or b"SAMLRequest" in resp.content or \
+            b"saml2/idp" in resp.content.lower():
+        raise DebugError(resp.status_code,
+                         "session expired (redirected to the IdP login) — "
+                         "run refresh_cookies_for and start over",
+                         session.system.name, action)
+    ctype = resp.headers.get("content-type", "").split(";")[0].strip()
+    head = f"HTTP {resp.status_code} {ctype}".rstrip()
+    if not resp.content:
+        return f"{head}\n(empty body)"
+    if ctype and not any(t in ctype for t in _TEXT_TYPES):
+        return f"{head}\n({len(resp.content)} bytes of binary content)"
+    text = resp.text
+    if len(text) > HTTP_BODY_LIMIT:
+        text = (f"{text[:HTTP_BODY_LIMIT]}\n… cut at {HTTP_BODY_LIMIT} of "
+                f"{len(text)} chars")
+    return f"{head}\n{text}"
+
+
 # --- formatting -------------------------------------------------------------
 
 def format_breakpoints(rows: list[dict]) -> str:
@@ -551,6 +636,24 @@ def format_variables(rows: list[dict]) -> str:
         kind = f"  [{r['type']}]" if r["type"] else ""
         out.append(f"{r['name']} = {r['value']}{kind}")
     return "\n".join(out)
+
+
+def format_run(label: str, outcome: dict, system: str) -> str:
+    """What run_class and run_http report for a run_and_wait outcome."""
+    state = outcome["state"]
+    if state == "done":
+        return outcome["text"]
+    if state == "caught":
+        d = outcome["debuggee"]
+        return (f"caught: {label} stopped at line {d['line']}\n"
+                f"{d['uri']}\n→ call debug_attach")
+    if state == "busy":
+        return f"Error: another run is still in flight on {system}"
+    if state == "blocked":
+        return (f"Error: {system} is still stopped at an earlier "
+                f"debuggee — call debug_detach first")
+    return ("still running — call debug_poll to collect the output "
+            "(or debug_poll to see whether it hit a breakpoint)")
 
 
 def format_state(state: dict) -> str:
