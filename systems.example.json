@@ -6,6 +6,19 @@
     "auth": "cookie",
     "cookie_file": "C:\\path\\to\\my-cloud-cookies.txt"
   },
+  "my-cloud-full": {
+    "url": "https://myYYYYYY.s4hana.cloud.sap",
+    "client": "100",
+    "language": "EN",
+    "auth": "cookie",
+    "cookie_file": "C:\\path\\to\\my-cloud-full-cookies.txt",
+    "allow_write": true,
+    "write_packages": ["ZVNEXT_*", "$TMP"],
+    "write_objects": ["ZI_*", "ZC_*", "ZBP_*", "ZCL_*", "ZSD_*", "ZSB_*"],
+    "allow_debug": true,
+    "debug_timeout": 600,
+    "debug_listen_seconds": 120
+  },
   "dev-basic": {
     "url": "https://dev.example.local:44300",
     "client": "001",
@@ -15,5 +28,13 @@
     "password": "secret",
     "allow_write": true,
     "write_packages": ["Z*", "$TMP"]
+  },
+  "dev-readonly": {
+    "url": "https://qas.example.local:44300",
+    "client": "100",
+    "language": "EN",
+    "auth": "basic",
+    "username": "READER",
+    "password": "secret"
   }
 }
