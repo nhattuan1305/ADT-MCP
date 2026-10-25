@@ -99,3 +99,53 @@ def test_grep_package_searches_message_class_texts():
     client = ADTClient(httpx.Client(transport=httpx.MockTransport(handler)))
     out = client.grep_package(_system(), "ZPKG", r"saved")
     assert "ZMSG:2: 001  Item &1 saved" in out
+
+
+def test_grep_package_ignores_types_without_source():
+    # SRVB/TTYP/SUSH answer 404 on /source/main; they are not "unreadable".
+    nodes = NODES.replace(
+        b"</TREE_CONTENT>",
+        b"<SEU_ADT_REPOSITORY_OBJ_NODE><OBJECT_TYPE>SRVB/SVB</OBJECT_TYPE>"
+        b"<OBJECT_NAME>ZSB_X</OBJECT_NAME><OBJECT_URI>/sap/bc/adt/businessservices/bindings/zsb_x"
+        b"</OBJECT_URI></SEU_ADT_REPOSITORY_OBJ_NODE>"
+        b"<SEU_ADT_REPOSITORY_OBJ_NODE><OBJECT_TYPE>TTYP/DA</OBJECT_TYPE>"
+        b"<OBJECT_NAME>ZTT</OBJECT_NAME><OBJECT_URI>/sap/bc/adt/ddic/tabletypes/ztt"
+        b"</OBJECT_URI></SEU_ADT_REPOSITORY_OBJ_NODE></TREE_CONTENT>")
+    def handler(request):
+        if "nodestructure" in str(request.url):
+            return httpx.Response(200, content=nodes)
+        src = SOURCES.get(request.url.path)
+        if src is None:
+            return httpx.Response(404)
+        return httpx.Response(200, text=src,
+                              headers={"content-type": "text/plain"})
+    client = ADTClient(httpx.Client(transport=httpx.MockTransport(handler)))
+    assert client.grep_package(_system(), "ZPKG", "nothing_here") == \
+        "No matches for 'nothing_here' in package ZPKG"
+    assert "could NOT be read" not in client.get_package_source(_system(), "ZPKG")
+
+
+def test_ddls_revisions_hang_off_the_object():
+    from adt_mcp.adt_client import revision_url
+    assert revision_url("DDLS", "zi_a") == "/sap/bc/adt/ddic/ddl/sources/ZI_A/versions"
+    assert revision_url("BDEF", "zi_a").endswith("/ZI_A/source/main/versions")
+
+
+def test_grep_package_skips_an_unreadable_object_instead_of_aborting():
+    # On cloud, reading some SAP objects answers 403 while the session is
+    # fine: that object is skipped and named, the rest is still searched.
+    def handler(request):
+        if "nodestructure" in str(request.url):
+            return httpx.Response(200, content=NODES)
+        if request.url.path == "/sap/bc/adt/programs/programs/zprog/source/main":
+            return httpx.Response(403)
+        src = SOURCES.get(request.url.path)
+        if src is None:
+            return httpx.Response(404)
+        return httpx.Response(200, text=src,
+                              headers={"content-type": "text/plain"})
+    client = ADTClient(httpx.Client(transport=httpx.MockTransport(handler)))
+    out = client.grep_package(_system(), "ZPKG", r"lhc_x IMPLEMENTATION")
+    assert "ZBP_I_X[implementations]:3:" in out
+    assert "ZPROG (no authorization to read" in out
+    assert "cookie expired" not in out

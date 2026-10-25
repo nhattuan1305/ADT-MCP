@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+from dataclasses import asdict, replace
 import anyio
 from mcp.server.fastmcp import FastMCP
 from starlette.requests import Request
@@ -14,16 +15,33 @@ from starlette.responses import JSONResponse, HTMLResponse, PlainTextResponse
 from .paths import cookies_dir as _cookies_dir, web_dir as _web_dir
 from .registry import System, SystemRegistry
 from .adt_client import (ADTClient, LARGE_SOURCE_CHARS, check_write,
-                         large_source_reply, slice_lines)
+                         large_source_reply, slice_lines, snippet_label)
 from . import batch_objects as _batch
 from .push_local import push_local as _push_local
 from .preview_batch import data_preview_batch as _data_preview_batch
 from .cookie_refresh import refresh_cookies, interactive_login, cdp_capture
 from . import debugger as dbg
-from .debug_pool import DebugError, DebugSessionPool
+from .debug_pool import DebugError, DebugSession, DebugSessionPool
 from .debug_session import DebugManager
 
 _log = logging.getLogger("adt_mcp")
+_SRC = os.path.dirname(os.path.abspath(__file__))
+
+
+def stale_note(started: float, folder: str) -> str:
+    """A warning when .py files in folder changed after this process started.
+
+    The server only loads its code at start: an edit without a restart leaves
+    tools behaving like the old code while README and source say otherwise.
+    """
+    changed = sorted(f for f in os.listdir(folder) if f.endswith(".py")
+                     and os.path.getmtime(os.path.join(folder, f)) > started)
+    if not changed:
+        return ""
+    since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started))
+    return (f"\nWARNING: server code changed after this process started "
+            f"({since}): {', '.join(changed)} — restart the server "
+            f"(run.bat) to load it.")
 
 
 def format_systems(systems: list[System]) -> str:
@@ -31,7 +49,9 @@ def format_systems(systems: list[System]) -> str:
         return "No systems configured. Open the web admin to add one."
     lines = ["Available systems:"]
     for s in systems:
-        lines.append(f"- {s.name}: {s.url} (client {s.client}, auth {s.auth})")
+        api = f", api {s.api_host()}" if s.api_host() else ""
+        lines.append(f"- {s.name}: {s.url} (client {s.client}, auth {s.auth}"
+                     f"{api})")
     return "\n".join(lines)
 
 
@@ -112,9 +132,10 @@ class SessionKeeper:
     """Re-login cookie systems whose SAP session has expired.
 
     SAP drops an idle cookie session, and every call then fails until someone
-    runs refresh_cookies_for. For systems with stored credentials this is done
-    here instead: probe before a call once the system has been idle, and retry
-    a call once if it still reports an expired session.
+    logs in again. For systems with stored credentials that happens here,
+    silently: probe before a call once the system has been idle, and retry a
+    call once if it still reports an expired session. Without credentials the
+    error gets a line saying where to log in.
     """
     IDLE_SECONDS = 300
 
@@ -156,7 +177,12 @@ class SessionKeeper:
         except KeyError:
             return fn()
         if not self.can_refresh(s):
-            return fn()
+            result = fn()
+            if looks_expired(result) and s.auth == "cookie":
+                result += ("\n(no stored username/password for automatic "
+                           "login: log in again from the web admin, then "
+                           "retry)")
+            return result
         refreshed = None
         with self._lock:
             last = self._last_used.get(s.name)
@@ -187,7 +213,6 @@ CORE_TOOLS = {
     "get_source_by_uri", "get_context", "grep_package", "find_references",
     "update_source", "update_class_include", "create_object", "activate",
     "syntax_check", "run_unit_tests", "data_preview", "data_preview_batch",
-    "refresh_cookies_for",
     "clone_package", "push_local",
 }
 
@@ -197,6 +222,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     # keep working after this process restarts even if they send an old
     # Mcp-Session-Id.
     mcp = FastMCP("adt-mcp", host="127.0.0.1", stateless_http=True)
+    started = time.time()
     mcp.registry = registry  # type: ignore[attr-defined]
     mcp.adt = adt            # type: ignore[attr-defined]
 
@@ -214,7 +240,8 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             target = fn
             # Sync tools that take a system go through the keeper, so an
             # expired cookie session is renewed without a manual refresh.
-            # Async tools (debugger, refresh_cookies_for) manage their own.
+            # Async tools call keeper.call themselves; the debugger's own
+            # channels log in again in DebugSessionPool.run.
             if ("system" in inspect.signature(fn).parameters
                     and not inspect.iscoroutinefunction(fn)):
                 @functools.wraps(fn)
@@ -226,7 +253,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("list_systems")
     def list_systems() -> str:
         """List configured SAP systems available for source retrieval."""
-        return format_systems(registry.list())
+        return format_systems(registry.list()) + stale_note(started, _SRC)
 
     @tool("check_connection")
     def check_connection() -> str:
@@ -235,7 +262,8 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         Probes each system's ADT discovery endpoint and reports whether it is
         connected and which user the connection authenticates as.
         """
-        return format_connections(adt.check_connections(registry.list()))
+        return (format_connections(adt.check_connections(registry.list()))
+                + stale_note(started, _SRC))
 
     @tool("get_source")
     def get_source(system: str, object_type: str | None = None,
@@ -307,8 +335,9 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                         hashes: bool = False,
                         objects: list[dict | str] | None = None) -> str:
         """A few lines about one object, no source: package, description,
-        active/inactive, last changed at+by, created, and per-include changes
-        for a CLAS. Use it to find an object's package or to see whether
+        active/inactive, last changed at+by (user id and name), created, the
+        transport(s) it is recorded in, and per-include changes for a CLAS.
+        Use it to find an object's package or transport, or to see whether
         someone changed it in ADT. hashes=True also reads the source and
         shows the hash per part, comparable with the to_file sidecar.
         Several objects: objects=[{"type":"DDLS","name":"ZI_A"},...] (max 50)
@@ -370,12 +399,15 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         return _fmt_objects(objs)
 
     @tool("search_objects")
-    def search_objects(system: str, query: str, max_results: int = 20) -> str:
-        """Search ABAP objects by name/wildcard (e.g. 'ZCL_ORDER*')."""
+    def search_objects(system: str, query: str, max_results: int = 20,
+                       object_type: str = "", user: str = "",
+                       released: bool = False) -> str:
+        """Search ABAP objects by name/wildcard (e.g. 'ZCL_ORDER*'). Filters: object_type (CLAS, DDLS…), user (responsible, e.g. CB998…), released=True keeps objects released under any contract (C0 extend-only and key-user-only included), e.g. query='I_*COUNTRY*'; confirm use in code with api_release_state (C1). No package filter: use list_package."""
         sys, err = _resolve(system)
         if err:
             return err
-        return _fmt_objects(adt.search_objects(sys, query, max_results))
+        return _fmt_objects(adt.search_objects(sys, query, max_results,
+                                               object_type, user, released))
 
     @tool("get_source_by_uri")
     def get_source_by_uri(system: str, uri: str) -> str:
@@ -505,8 +537,12 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("find_references")
     def find_references(system: str, object_uri: str, line: int = 0,
-                        column: int = 0) -> str:
-        """Where-used for object_uri (from list/search). Optional line+column for a symbol at that position."""
+                        column: int = 0, snippets: bool = False) -> str:
+        """Where-used for object_uri (from list/search). Optional line+column for a symbol at that position.
+
+        snippets=True returns the code line of each use instead of the object
+        list: NAME[include]:line: code (inside a method, line 1 = METHOD).
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -515,18 +551,47 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             return res
         if not res:
             return "(no references found)"
+        ids = [r["identifier"] for r in res if r.get("identifier")]
+        if snippets and ids:
+            found = adt.usage_snippets(sys, ids)
+            if isinstance(found, str):
+                return found
+            return "\n".join(f"{snippet_label(s['uri'])}: {s['content'].strip()}"
+                             for s in found) or "(no code lines returned)"
         lines = []
         for r in res:
             pkg = f" ({r['package']})" if r.get("package") else ""
             lines.append(f"{r['type']:<10} {r['name']}{pkg}\t[{r['uri']}]")
         return "\n".join(lines)
 
-    @tool("cds_dependencies")
-    def cds_dependencies(system: str, ddls_name: str) -> str:
-        """Upstream deps of a CDS view (FROM/JOIN/ASSOCIATION/COMPOSITION), parsed from source. Downstream: use find_references."""
+    @tool("find_definition")
+    def find_definition(system: str, object_type: str, name: str, line: int,
+                        symbol: str = "", column: int = -1, include: str = "",
+                        implementation: bool = False,
+                        function_group: str | None = None) -> str:
+        """Go to definition: where the name at a source position is declared, the declaring statement and its signature (parameters, types).
+
+        Point at it with line + symbol="lv_total" (a name on that line) or
+        line + column (0-based). include: a CLAS include (implementations for
+        RAP handlers); line numbers are that part's. implementation=True gives
+        the METHOD block instead of the declaration.
+        """
         sys, err = _resolve(system)
         if err:
             return err
+        return adt.find_definition(sys, object_type, name, line, symbol,
+                                   column, include, function_group,
+                                   implementation)
+
+    @tool("cds_dependencies")
+    def cds_dependencies(system: str, ddls_name: str,
+                         tree: bool = False) -> str:
+        """Upstream deps of a CDS view (FROM/JOIN/ASSOCIATION/COMPOSITION), parsed from source. tree=True: SAP's full SQL dependency tree down to the tables, every level (FROM/JOIN only, no associations). Downstream: use find_references."""
+        sys, err = _resolve(system)
+        if err:
+            return err
+        if tree:
+            return adt.cds_dependency_tree(sys, ddls_name)
         res = adt.cds_dependencies(sys, ddls_name)
         if isinstance(res, str):
             return res
@@ -565,6 +630,37 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                                       method, timeout)
         # A run can take minutes; on the event loop it would block every
         # other tool call until it ends.
+        return await anyio.to_thread.run_sync(
+            lambda: keeper.call(system, work))
+
+    @tool("run_atc")
+    async def run_atc(system: str, object_type: str | None = None,
+                      name: str | None = None, objects: list | None = None,
+                      package: str = "", variant: str = "",
+                      max_findings: int = 100, timeout: int = 300,
+                      function_group: str | None = None) -> str:
+        """Run ATC (ABAP Test Cockpit) checks; findings by priority with object, line, check and message.
+
+        One object (object_type+name), objects=[…] (max 50) or package=.
+        variant "" = the system's check variant (ABAP Cloud:
+        ABAP_CLOUD_DEVELOPMENT_DEFAULT). A big package can run past timeout
+        (seconds): check fewer objects.
+        """
+        def work():
+            sys, err = _resolve(system)
+            if err:
+                return err
+            refs = []
+            if objects:
+                parsed = _batch.parse_objects(objects)
+                if isinstance(parsed, str):
+                    return parsed
+                refs = [(o["type"], o["name"], o.get("function_group"))
+                        for o in parsed]
+            elif object_type and name:
+                refs = [(object_type, name, function_group)]
+            return adt.run_atc(sys, refs, package, variant, max_findings,
+                               timeout)
         return await anyio.to_thread.run_sync(
             lambda: keeper.call(system, work))
 
@@ -644,6 +740,63 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             return err
         return adt.trace_analyze(sys, trace_uri, top)
 
+    @tool("crosstrace_start")
+    def crosstrace_start(system: str,
+                         components: str = "SAP.BC.BEHV.CORE,SAP.BC.BEHV.DVM,"
+                                           "SAP.BC.SADL.RUNTIME,"
+                                           "SAP.BC.RAP.SRV.DSP.RUNTIME,"
+                                           "SAP.GW.SERVER",
+                         request_type: str = "", user: str = "",
+                         level: int = 2, max_traces: int = 3,
+                         expires_minutes: int = 60) -> str:
+        """Arm an ABAP Cross Trace (RAP/SADL/Gateway runtime trace) for one user's next requests — no breakpoint, nothing is held. Then run the workload → crosstrace_read → crosstrace_stop.
+
+        components: comma list of leaf components (SAP.BC.BEHV.CORE,
+        SAP.BC.BEHV.DVM = determinations/validations, SAP.BC.SADL.RUNTIME,
+        SAP.GW.SERVER …; a group like "SAP." traces nothing). request_type:
+        4 = OData V4, O = V2, U = URL, B = batch job, "" = any. level 1
+        essential … 4 verbose. user "" = your ABAP user (a CC… user works too).
+        """
+        sys, err = _resolve(system)
+        if err:
+            return err
+        comps = [c.strip() for c in components.split(",") if c.strip()]
+        return adt.crosstrace_start(sys, comps, request_type, user, level,
+                                    max_traces, expires_minutes)
+
+    @tool("crosstrace_read")
+    def crosstrace_read(system: str, trace_id: str = "", user: str = "",
+                        max_records: int = 200) -> str:
+        """Cross trace results. No trace_id: active activations and the user's traces (newest last). With trace_id: the request and its records (component, object, procedure, message)."""
+        sys, err = _resolve(system)
+        if err:
+            return err
+        return adt.crosstrace_read(sys, trace_id, user, max_records)
+
+    @tool("crosstrace_stop")
+    def crosstrace_stop(system: str, activation_id: str = "") -> str:
+        """Delete a cross trace activation (id from crosstrace_start/read), or all activations you created. Recorded traces stay readable."""
+        sys, err = _resolve(system)
+        if err:
+            return err
+        return adt.crosstrace_stop(sys, activation_id)
+
+    @tool("sql_trace")
+    def sql_trace(system: str, action: str = "status", user: str = "") -> str:
+        """ST05 SQL trace: action=on (for one user, default yours) | off | status. ADT only switches it; analyse the records in the Fiori app the reply links. Turn it off when done."""
+        sys, err = _resolve(system)
+        if err:
+            return err
+        return adt.sql_trace(sys, action, user)
+
+    @tool("get_job_catalog")
+    def get_job_catalog(system: str, name: str) -> str:
+        """Application job catalog of a job class, catalog (SAJC) or template (SAJT): the class, every parameter with its title and template default — what to fill in before run_http POSTs the job class."""
+        sys, err = _resolve(system)
+        if err:
+            return err
+        return adt.job_catalog(sys, name)
+
     @tool("list_dumps")
     def list_dumps(system: str, from_date: str = "", to_date: str = "",
                    max_dumps: int = 50) -> str:
@@ -696,6 +849,27 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             return err
         return adt.create_transport(sys, description)
 
+    @tool("find_user")
+    def find_user(system: str, query: str = "", max_results: int = 20) -> str:
+        """Find SAP users by id or name, ignoring case and accents ('nhat' finds 'Pham Dang Nhat'). Gives the CB… id for debug_user, or who an id in get_object_info / list_transports is."""
+        sys, err = _resolve(system)
+        if err:
+            return err
+        return adt.find_users(sys, query, max_results)
+
+    @tool("publish_service_binding")
+    async def publish_service_binding(system: str, name: str,
+                                      unpublish: bool = False) -> str:
+        """Publish an OData V2/V4 service binding (SRVB) — Eclipse's Publish button; unpublish=True for Unpublish (write; needs allow_write + write_packages). Takes ~2 min; the service answers ~1 min after publish. Already in that state = no-op."""
+        def work():
+            sys, err = _resolve(system)
+            if err:
+                return err
+            return adt.publish_service_binding(sys, name, unpublish)
+        # Publishing takes minutes: keep it off the event loop.
+        return await anyio.to_thread.run_sync(
+            lambda: keeper.call(system, work))
+
     @tool("pretty_print")
     def pretty_print(system: str, source: str) -> str:
         """Format ABAP source via ADT pretty printer (applies the system's keyword-case/indent settings). Returns formatted code."""
@@ -741,7 +915,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                       transport: str | None = None,
                       function_group: str | None = None,
                       activate: bool = True) -> str:
-        """Edit + activate an object (write; needs allow_write). Types CLAS/PROG/INTF/INCL/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU/FUGR. activate=False to defer."""
+        """Edit + activate an object (write; needs allow_write). Types CLAS/PROG/INTF/INCL/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU/FUGR. activate=False to defer. transport omitted = the request the object is already recorded in."""
         sys, err = _resolve(system)
         if err:
             return err
@@ -807,7 +981,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                       transport: str | None = None,
                       service_definition: str | None = None,
                       binding_version: str = "V2") -> str:
-        """Create RAP object (write; needs allow_write). Types CLAS/PROG/INTF/DDLS/DDLX/DCLS/DTEL/DOMA/BDEF/SRVD/SRVB/TABL. package must exist; transport for transportable pkgs; source (if given) is written+activated; SRVB needs service_definition."""
+        """Create RAP object (write; needs allow_write). Types CLAS/PROG/INTF/DDLS/DDLX/DCLS/DTEL/DOMA/BDEF/SRVD/SRVB/TABL. package must exist; transport for transportable pkgs (without it the package is checked first: a change-recording package gets an error listing its open requests, nothing created); source (if given) is written+activated; SRVB needs service_definition, then publish_service_binding."""
         sys, err = _resolve(system)
         if err:
             return err
@@ -880,14 +1054,6 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         return adt.clone_package(src, tgt, source_package, target_package,
                                  suffix, dry_run, transport)
 
-    @tool("refresh_cookies_for")
-    async def refresh_cookies_for(system: str) -> str:
-        """Refresh expired session cookies (headless login with stored creds). Use when calls report session expired."""
-        # resolve_and_refresh drives sync Playwright; FastMCP runs sync tools
-        # directly in the event loop thread, where sync_playwright() raises.
-        # Offload to a worker thread like the web-admin routes do.
-        return await anyio.to_thread.run_sync(resolve_and_refresh, registry, system)
-
     # ------------------------------------------------------------------
     # Debugger. Everything below additionally needs "allow_debug": true on the
     # system — run_class executes arbitrary ABAP on the tenant, which is a
@@ -941,6 +1107,8 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         statement="SELECT" to have the server find the line (comments skipped)
         and report which one it chose; occurrence=2 takes the second match.
         condition is an ABAP expression, e.g. "lv_i > 3".
+        Breakpoints add up: earlier ones stay armed, and
+        debug_step("stepContinue") runs on to the next one.
 
         include: for a CLAS, put the breakpoint in a class include instead of
         the main source — definitions | implementations | macros | testclasses.
@@ -972,12 +1140,58 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                 spec["condition"] = condition.strip()
             user = debug_manager.user(sys)
             rows = debug_manager.run_control(
-                sys, lambda s: dbg.set_breakpoints(s, [spec], user))
-            # Remembered because there is no list-breakpoints call over REST:
-            # this is the only way shutdown can clean them up, and a forgotten
-            # external breakpoint pops the debugger open on a real session.
-            debug_manager.remember_breakpoints(sys, [r["id"] for r in rows])
-            return dbg.format_breakpoints(rows) + note
+                sys, lambda s: debug_manager.set_breakpoint(sys, s, spec, user))
+            if rows[-1] is None:
+                return ("Error: SAP returned no breakpoint for it — is the "
+                        "line an executable statement?")
+            armed = sum(1 for r in rows if r)
+            return (dbg.format_breakpoints([rows[-1]])
+                    + f"\n     armed on {sys.name}: {armed} breakpoint(s), "
+                      f"user {user}" + note)
+        return await _in_thread(work)
+
+    @tool("debug_break_on")
+    async def debug_break_on(system: str, statement: str = "",
+                             exception: str = "", message_id: str = "",
+                             message_number: str = "",
+                             message_type: str = "E") -> str:
+        """Break wherever a statement runs, an exception is raised or a message is sent — no line needed.
+
+        Exactly one of: statement="COMMIT ENTITIES" (an ABAP statement as
+        Eclipse lists them: MESSAGE, RAISE EXCEPTION, MODIFY ENTITIES, CALL
+        FUNCTION …), exception="CX_SY_ZERODIVIDE", or message_id="ZMSG"
+        (message_number "" = any number; message_type E/W/I/S/A/X).
+        It catches EVERY request of the debug user, SAP standard code and
+        your Eclipse included — listen briefly, debug_clear_breakpoints after.
+        Then debug_listen → run → debug_poll → debug_attach as usual.
+        """
+        def work():
+            sys, err = _debug_system(system)
+            if err:
+                return err
+            given = [k for k, v in (("statement", statement),
+                                    ("exception", exception),
+                                    ("message_id", message_id)) if v.strip()]
+            if len(given) != 1:
+                return ("Error: pass exactly one of statement=, exception= or "
+                        "message_id=")
+            if statement.strip():
+                spec = {"kind": "statement", "statement": statement.strip()}
+            elif exception.strip():
+                spec = {"kind": "exception", "exception": exception.strip()}
+            else:
+                spec = {"kind": "message", "msg_id": message_id.strip(),
+                        "msg_no": message_number.strip(),
+                        "msg_type": message_type.strip() or "E"}
+            user = debug_manager.user(sys)
+            rows = debug_manager.run_control(
+                sys, lambda s: debug_manager.set_breakpoint(sys, s, spec, user))
+            if rows[-1] is None:
+                return "Error: SAP returned no breakpoint for it"
+            armed = sum(1 for r in rows if r)
+            return (dbg.format_breakpoints([rows[-1]])
+                    + f"\n     armed on {sys.name}: {armed} breakpoint(s), "
+                      f"user {user} — catches every request of this user")
         return await _in_thread(work)
 
     @tool("debug_delete_breakpoint")
@@ -987,7 +1201,9 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             sys, err = _debug_system(system)
             if err:
                 return err
-            user = debug_manager.user(sys)
+            # As the user it was set with: debug_user may have changed since.
+            user = (debug_manager.breakpoint_user(sys)
+                    or debug_manager.user(sys))
             debug_manager.run_control(
                 sys, lambda s: dbg.delete_breakpoint(s, breakpoint_id, user))
             debug_manager.forget_breakpoint(sys, breakpoint_id)
@@ -1005,18 +1221,9 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             sys, err = _debug_system(system)
             if err:
                 return err
-            user = debug_manager.user(sys)
-            ids = debug_manager.breakpoint_ids(sys)
-            for ident in ids:
-                try:
-                    debug_manager.run_control(
-                        sys, lambda s, i=ident: dbg.delete_breakpoint(s, i, user))
-                except DebugError:
-                    pass
-                debug_manager.forget_breakpoint(sys, ident)
-            debug_manager.run_control(
-                sys, lambda s: dbg.clear_breakpoints(s, user))
-            return f"OK: cleared {len(ids)} known breakpoint(s) on {sys.name}"
+            n = debug_manager.run_control(
+                sys, lambda s: debug_manager.clear_breakpoints(sys, s))
+            return f"OK: cleared {n} known breakpoint(s) on {sys.name}"
         return await _in_thread(work)
 
     @tool("debug_listen")
@@ -1035,7 +1242,11 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             failed = debug_manager.start_listen(sys, seconds=wait)
             if failed:
                 return failed
-            return (f"OK: listening on {sys.name} for up to {wait}s.\n"
+            # debug_user persists in the config: say whose requests are
+            # caught, or a forgotten CC… user silently misses run_class.
+            return (f"OK: listening on {sys.name} for up to {wait}s, "
+                    f"catching requests of user "
+                    f"{debug_manager.user(sys)}.\n"
                     f"→ now call run_class or run_http, then debug_poll")
         return await _in_thread(work)
 
@@ -1129,6 +1340,24 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                 sys, lambda s: dbg.get_variables(s, names)))
         return await _in_thread(work)
 
+    @tool("debug_watchpoint")
+    async def debug_watchpoint(system: str, variable: str = "",
+                               condition: str = "") -> str:
+        """While attached: stop when a variable changes. variable="LV_TOTAL" sets one (condition: optional ABAP expression, e.g. "lv_total > 20"); then debug_step("stepContinue") stops right after each change. No variable: list watchpoints with old/current value. They end with the debug session."""
+        def work():
+            sys, err = _debug_system(system)
+            if err:
+                return err
+            missing = debug_manager.require_attached(sys)
+            if missing:
+                return missing
+            if variable.strip():
+                return dbg.format_watchpoints(debug_manager.run_attached(
+                    sys, lambda s: dbg.set_watchpoint(s, variable, condition)))
+            return dbg.format_watchpoints(
+                debug_manager.run_attached(sys, dbg.get_watchpoints))
+        return await _in_thread(work)
+
     @tool("debug_step")
     async def debug_step(system: str, step_type: str = "stepOver",
                          target_uri: str = "") -> str:
@@ -1173,10 +1402,21 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     async def run_http(system: str, method: str, path: str, body: str = "",
                        body_base64: str = "", content_type: str = "",
                        accept: str = "*/*",
-                       headers: dict[str, str] | None = None) -> str:
+                       headers: dict[str, str] | None = None,
+                       api: bool = False) -> str:
         """Send one HTTP request to the tenant, in the background like
         run_class: for code only an HTTP request reaches. Needs allow_debug.
         Anything but GET changes real data.
+
+        api=True sends it to the system's api_url (default on S/4HANA Cloud:
+        the system host plus "-api", e.g. my1-api.s4hana.cloud.sap) with basic
+        auth api_username/api_password — inbound SOAP/OData APIs of a
+        communication arrangement, e.g. POST /sap/bc/srt/scs_ext/sap/<service>
+        with content_type="text/xml; charset=utf-8" and a SOAPAction header.
+        It runs inline as that communication user's CC… user: only a
+        debug_user set to that CC… user catches it, and a caught request
+        blocks this call. To debug one, send it from outside in the background
+        (a script with the same basic auth), then debug_poll → debug_attach.
 
         path is a path on the tenant, query included (sap-client is added):
         - RAP behavior through the app's OData V4 service, e.g. an action:
@@ -1199,6 +1439,23 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             if err:
                 return err
             limit = debug_manager.exec_timeout(sys)
+            if api:
+                api_host = sys.api_host()
+                if not (api_host and sys.api_username and sys.api_password):
+                    return (f"Error: system {sys.name!r} has no API login — "
+                            f"fill api_username/api_password (and api_url "
+                            f"when not S/4HANA Cloud) in the web admin or "
+                            f"systems.json")
+                session = DebugSession(replace(
+                    sys, url=api_host, auth="basic",
+                    username=sys.api_username, password=sys.api_password,
+                    cookie_file=None, cookie_string=None), timeout=limit)
+                try:
+                    return dbg.run_http(session, method, path, body,
+                                        body_base64, content_type, accept,
+                                        headers, timeout=limit)
+                finally:
+                    session.close()
             outcome = debug_manager.run_and_wait(
                 sys, lambda s: _guarded(lambda: dbg.run_http(
                     s, method, path, body, body_base64, content_type, accept,
@@ -1215,42 +1472,62 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         with open(path, encoding="utf-8") as f:
             return HTMLResponse(f.read())
 
+    _SECRETS = ("password", "api_password", "cookie_string")
+
+    def _not_json(request: Request) -> JSONResponse | None:
+        """415 unless the request is JSON.
+
+        A cross-site page can POST text/plain without a CORS preflight;
+        requiring JSON makes the browser ask first, and we never say yes.
+        """
+        if request.headers.get("content-type", "").split(";")[0].strip() \
+                == "application/json":
+            return None
+        return JSONResponse({"ok": False, "result":
+                             "Error: Content-Type must be application/json"},
+                            status_code=415)
+
     @mcp.custom_route("/api/systems", methods=["GET"])
     async def api_list(request: Request) -> JSONResponse:
-        systems = [
-            {"name": s.name, "url": s.url, "client": s.client,
-             "language": s.language, "auth": s.auth}
-            for s in registry.list()
-        ]
+        systems = []
+        for s in registry.list():
+            d = asdict(s)
+            # Secrets never leave the server; the form only learns one is set.
+            for k in _SECRETS:
+                d[f"has_{k}"] = bool(d.pop(k))
+            systems.append(d)
         return JSONResponse({"systems": systems})
 
     @mcp.custom_route("/api/systems", methods=["POST"])
     async def api_upsert(request: Request) -> JSONResponse:
+        """Create or partially update a system.
+
+        Fields left out — and blank secrets — keep their stored value, so
+        editing a URL never switches allow_write/allow_debug back off.
+        """
+        if (refused := _not_json(request)) is not None:
+            return refused
         body = await request.json()
-        # The admin form knows nothing about the safety flags, so carry them
-        # over from the stored record. Rebuilding the System from the form
-        # alone would silently switch allow_write/allow_debug back off the
-        # first time somebody edited a URL.
+        name = (body.get("name") or "").strip()
         try:
-            old = registry.get(body["name"])
+            old = registry.get(name)
+            name, merged = old.name, old.to_dict()
         except KeyError:
-            old = None
-        sys = System(
-            name=body["name"], url=body["url"],
-            client=body.get("client", "001"),
-            language=body.get("language", "EN"),
-            auth=body.get("auth", "basic"),
-            username=body.get("username"), password=body.get("password"),
-            cookie_file=body.get("cookie_file"),
-            cookie_string=body.get("cookie_string"),
-            allow_write=getattr(old, "allow_write", False),
-            write_packages=getattr(old, "write_packages", None),
-            write_objects=getattr(old, "write_objects", None),
-            allow_debug=getattr(old, "allow_debug", False),
-            debug_timeout=getattr(old, "debug_timeout", 600),
-            debug_listen_seconds=getattr(old, "debug_listen_seconds", 120))
-        registry.upsert(sys)
-        return JSONResponse({"ok": True})
+            merged = {}
+        merged.update({k: v for k, v in body.items()
+                       if k != "name" and not (k in _SECRETS and not v)})
+        for k in ("write_packages", "write_objects"):
+            if isinstance(merged.get(k), str):
+                merged[k] = [p.strip() for p in merged[k].split(",")
+                             if p.strip()] or None
+        if not name or not merged.get("url"):
+            return JSONResponse({"ok": False, "result":
+                                 "Error: name and url are required"})
+        try:
+            registry.upsert(System.from_dict(name, merged))
+        except (TypeError, ValueError) as e:
+            return JSONResponse({"ok": False, "result": f"Error: {e}"})
+        return JSONResponse({"ok": True, "result": f"OK: saved {name}"})
 
     @mcp.custom_route("/api/systems/{name}", methods=["DELETE"])
     async def api_delete(request: Request) -> JSONResponse:
@@ -1263,7 +1540,10 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             sys = registry.get(request.path_params["name"])
         except KeyError:
             return JSONResponse({"result": "Error: unknown system"})
-        result = await anyio.to_thread.run_sync(adt.test_connection, sys)
+        try:
+            result = await anyio.to_thread.run_sync(adt.test_connection, sys)
+        except OSError as e:  # e.g. the cookie file was deleted
+            result = f"Error: {e}"
         return JSONResponse({"result": result})
 
     @mcp.custom_route("/api/systems/login", methods=["POST"])
@@ -1274,6 +1554,8 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                username?, password?}. mode=browser opens a visible IAS login
                (no password stored); mode=headless logs in with credentials.
         """
+        if (refused := _not_json(request)) is not None:
+            return refused
         body = await request.json()
         name = (body.get("name") or "").strip()
         url = (body.get("url") or "").strip()
@@ -1316,6 +1598,8 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         Uses stored username/password if present (headless), otherwise opens
         a visible browser for manual login.
         """
+        if (refused := _not_json(request)) is not None:
+            return refused
         try:
             sys = registry.get(request.path_params["name"])
         except KeyError:

@@ -4,7 +4,11 @@
     "client": "100",
     "language": "EN",
     "auth": "cookie",
-    "cookie_file": "C:\\path\\to\\my-cloud-cookies.txt"
+    "cookie_file": "C:\\path\\to\\my-cloud-cookies.txt",
+    "allow_debug": true,
+    "api_url": "https://myXXXXXX-api.s4hana.cloud.sap",
+    "api_username": "COMM_USER",
+    "api_password": "secret"
   },
   "my-cloud-full": {
     "url": "https://myYYYYYY.s4hana.cloud.sap",

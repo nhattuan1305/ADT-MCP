@@ -6,14 +6,16 @@ import html
 import json
 import os
 import re
+import stat
 import threading
 import time
+import unicodedata
 import fnmatch
 import difflib
 import xml.etree.ElementTree as ET
 import httpx
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urlsplit, quote
+from urllib.parse import urlsplit, quote, unquote
 from .registry import System
 
 
@@ -69,6 +71,10 @@ OBJECT_PATHS = {
 # Accept aliases for object types
 OBJECT_TYPE_ALIASES = {"STRUCT": "STRU"}
 
+# CTS request status codes (E070-TRSTATUS)
+TRANSPORT_STATUS = {"D": "modifiable", "L": "modifiable, protected",
+                    "O": "release started", "R": "released"}
+
 
 def build_rename_map(names: list[str], suffix: str) -> dict[str, str]:
     """{ORIG_NAME.upper(): ORIG_NAME.upper()+suffix.upper()} for clone rename."""
@@ -104,6 +110,13 @@ def clone_short_type(node_type: str) -> str:
 
 CLASS_INCLUDES = {"definitions", "implementations", "macros", "testclasses"}
 
+SYSTEM_INFO = "/sap/bc/adt/core/http/systeminformation"
+SYSTEM_INFO_CT = "application/vnd.sap.adt.core.http.systeminformation.v1+json"
+
+# Package members with a text source; the rest (SRVB, TTYP, SUSH, SICF, SIA*,
+# WAPA…) answer 404 on /source/main and would be reported as unreadable.
+SOURCE_TYPES = set(OBJECT_PATHS) | {"MSAG"}
+
 
 def object_root_path(object_type: str, name: str,
                      function_group: str | None = None) -> str:
@@ -130,22 +143,27 @@ def artifact_uri(root_path: str, role: str) -> str:
     return f"{root_path}/includes/{role}"
 
 
-def parse_lock_result(data: bytes) -> tuple[str, str]:
-    """Return (lock_handle, modification_support) from a LOCK response."""
+def parse_lock_result(data: bytes) -> tuple[str, str, str]:
+    """Return (lock_handle, modification_support, corrnr) from a LOCK response.
+
+    corrnr is the transport the object is already recorded in ("" if none).
+    """
     if not data:
-        return "", ""
+        return "", "", ""
     try:
         root = ET.fromstring(data)
     except ET.ParseError:
-        return "", ""
-    handle, mod = "", ""
+        return "", "", ""
+    handle, mod, corr = "", "", ""
     for el in root.iter():
         ln = _localname(el.tag)
         if ln == "LOCK_HANDLE":
             handle = (el.text or "").strip()
         elif ln == "MODIFICATION_SUPPORT":
             mod = (el.text or "").strip()
-    return handle, mod
+        elif ln == "CORRNR":
+            corr = (el.text or "").strip()
+    return handle, mod, corr
 
 
 def parse_lock_handle(data: bytes) -> str:
@@ -602,6 +620,25 @@ def parse_release_state(data: bytes) -> dict:
     return out
 
 
+def cloud_release(contracts: list[dict]) -> tuple[bool, str]:
+    """(code may use the object in ABAP Cloud, note on other releases).
+
+    Only C1 released for cloud development allows use in code. C0 is
+    extend-only (fields, BAdI implementations) and a contract released for
+    key user apps alone does not count — e.g. C_SALESORDERMANAGE has C0 cloud,
+    C_SALESORDERQUERY has C1 key-user-only; neither may be used in code.
+    """
+    def released(contract: str, cloud: bool) -> bool:
+        return any(c["contract"].upper() == contract
+                   and c["state"] == "RELEASED" and c["cloud"] == cloud
+                   for c in contracts)
+    if released("C1", True):
+        return True, ""
+    notes = (["C0: extend only"] if released("C0", True) else []) + (
+        ["C1: key user apps only"] if released("C1", False) else [])
+    return False, ", ".join(notes)
+
+
 def parse_transports(data: bytes) -> list[dict]:
     """Parse a CTS transportorganizertree response into request dicts.
 
@@ -1019,8 +1056,9 @@ def source_hash(text: str) -> str:
 
 
 def _is_link(path: str) -> bool:
-    isjunction = getattr(os.path, "isjunction", None)
-    return os.path.islink(path) or bool(isjunction and isjunction(path))
+    # os.path.isjunction is 3.12+; the reparse tag tells a junction from 3.8.
+    tag = getattr(os.lstat(path), "st_reparse_tag", 0)
+    return os.path.islink(path) or tag == stat.IO_REPARSE_TAG_MOUNT_POINT
 
 
 def check_real_path(path: str) -> str | None:
@@ -1097,6 +1135,187 @@ def parse_object_info(data: bytes) -> dict:
                 "changed_by": ea.get("changedBy", ""),
             })
     return info
+
+
+def fold_text(text: str) -> str:
+    """Lower case without accents, so "Nhật" matches "nhat"."""
+    text = unicodedata.normalize("NFKD", text.replace("đ", "d").replace("Đ", "D"))
+    return "".join(c for c in text if not unicodedata.combining(c)).casefold()
+
+
+def run_status(data: bytes) -> str:
+    """status attribute of an activation run ("running", "finished", …)."""
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return ""
+    return {_localname(k): v for k, v in root.attrib.items()
+            }.get("status", "").lower()
+
+
+def parse_users(data: bytes) -> dict[str, str]:
+    """system/users atom feed -> {user id: full name}."""
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return {}
+    out = {}
+    for entry in root.iter():
+        if _localname(entry.tag) != "entry":
+            continue
+        uid = name = ""
+        for child in entry:
+            ln = _localname(child.tag)
+            if ln == "id":
+                uid = (child.text or "").strip()
+            elif ln == "title":
+                name = (child.text or "").strip()
+        if uid:
+            out[uid.upper()] = name
+    return out
+
+
+def parse_object_transports(data: bytes) -> list[dict]:
+    """objectproperties/transports -> [{number, description, owner, status}]."""
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return []
+    out = []
+    for el in root.iter():
+        if _localname(el.tag) != "transport":
+            continue
+        a = {_localname(k): v for k, v in el.attrib.items()}
+        if a.get("number"):
+            out.append({"number": a["number"],
+                        "description": a.get("description", ""),
+                        "owner": a.get("owner", ""),
+                        "status": a.get("status", "")})
+    return out
+
+
+def parse_transport_check(data: bytes) -> dict:
+    """cts/transportchecks -> {result, recording, dlvunit, locked_in,
+    requests}. locked_in is the request the object is already in; requests
+    are the open ones the package accepts, as {number, description, owner}."""
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return {}
+    top = next((e for e in root.iter() if _localname(e.tag) == "DATA"), root)
+    kids = {_localname(c.tag): c for c in top}
+
+    def first_text(el, name: str) -> str:
+        for c in el.iter():
+            if _localname(c.tag) == name:
+                return (c.text or "").strip()
+        return ""
+
+    def headers(name: str) -> list[dict]:
+        parent = kids.get(name)
+        if parent is None:
+            return []
+        return [{"number": first_text(h, "TRKORR"),
+                 "description": first_text(h, "AS4TEXT"),
+                 "owner": first_text(h, "AS4USER")}
+                for h in parent.iter()
+                if _localname(h.tag) == "REQ_HEADER" and first_text(h, "TRKORR")]
+
+    locks = headers("LOCKS")
+    return {"result": (kids["RESULT"].text or "").strip() if "RESULT" in kids else "",
+            "recording": (kids["RECORDING"].text or "").strip() if "RECORDING" in kids else "",
+            "dlvunit": (kids["DLVUNIT"].text or "").strip() if "DLVUNIT" in kids else "",
+            "locked_in": locks[0]["number"] if locks else "",
+            "requests": headers("REQUESTS")}
+
+
+def parse_publish_result(data: bytes) -> tuple[str, str]:
+    """publishjobs answer -> (severity, text)."""
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return "", ""
+    vals = {_localname(e.tag): (e.text or "").strip() for e in root.iter()}
+    text = " ".join(t for t in (vals.get("SHORT_TEXT", ""),
+                                vals.get("LONG_TEXT", "")) if t)
+    return vals.get("SEVERITY", ""), text
+
+
+def parse_service_binding(data: bytes) -> dict:
+    """SRVB metadata -> {published, type, version, service, service_version,
+    srvd}."""
+    root = ET.fromstring(data)
+    ra = {_localname(k): v for k, v in root.attrib.items()}
+    out = {"published": ra.get("published", "").lower() == "true",
+           "type": "", "version": "", "service": "", "service_version": "",
+           "srvd": ""}
+    for el in root.iter():
+        ln = _localname(el.tag)
+        a = {_localname(k): v for k, v in el.attrib.items()}
+        if ln == "binding" and not out["type"]:
+            out["type"], out["version"] = (a.get("type", "").upper(),
+                                           a.get("version", "").upper())
+        elif ln == "services" and not out["service"]:
+            out["service"] = a.get("name", "")
+        elif ln == "content" and not out["service_version"]:
+            out["service_version"] = a.get("version", "")
+        elif ln == "serviceDefinition" and not out["srvd"]:
+            out["srvd"] = a.get("name", "")
+    return out
+
+
+def parse_dependency_graph(data: bytes) -> dict | None:
+    """ddl/dependencies/graphdata -> nested {name, type, relation, children}."""
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return None
+
+    def node(el) -> dict:
+        a = {_localname(k): v for k, v in el.attrib.items()}
+        props = {}
+        for c in el:
+            if _localname(c.tag) == "properties":
+                for e in c:
+                    key = {_localname(k): v for k, v in e.attrib.items()
+                           }.get("key", "")
+                    props[key] = (e.text or "").strip()
+        kids = [node(c) for c in el if _localname(c.tag) == "elementInfo"]
+        return {"name": props.get("ENTITY_NAME") or a.get("name", ""),
+                "type": props.get("TYPE", ""),
+                "relation": props.get("RELATION", ""),
+                "dcl": props.get("HAS_DCL") == "X",
+                # RELATED_OBJECTS_TREE lists access controls etc., not SQL
+                # sources; HAS_DCL already says what matters of it.
+                "children": [k for k in kids
+                             if not k["type"].startswith("RELATED_OBJECTS")]}
+
+    return node(root) if _localname(root.tag) == "elementInfo" else None
+
+
+def render_dependency_tree(tree: dict, max_lines: int = 300) -> str:
+    """Indented tree; a node seen before is listed but not expanded again."""
+    lines: list[str] = []
+    seen: set[str] = set()
+
+    def walk(n: dict, depth: int) -> None:
+        key = n["name"].upper()
+        again = key in seen and n["children"]
+        rel = f"{n['relation']} " if n["relation"] else ""
+        lines.append(f"{'  ' * depth}{rel}{n['name']} ({n['type'] or '?'})"
+                     + (" [DCL]" if n.get("dcl") else "")
+                     + ("  [see above]" if again else ""))
+        if again:
+            return
+        seen.add(key)
+        for c in n["children"]:
+            walk(c, depth + 1)
+
+    walk(tree, 0)
+    if len(lines) > max_lines:
+        return "\n".join(lines[:max_lines] + [
+            f"... {len(lines) - max_lines} more line(s) not shown"])
+    return "\n".join(lines)
 
 
 def parse_revision_feed(data: bytes) -> list[dict]:
@@ -1292,7 +1511,8 @@ REVISION_PATHS = {
     "PROG": "/sap/bc/adt/programs/programs/{name}/source/main/versions",
     "INTF": "/sap/bc/adt/oo/interfaces/{name}/includes/main/versions",
     "INCL": "/sap/bc/adt/programs/includes/{name}/source/main/versions",
-    "DDLS": "/sap/bc/adt/ddic/ddl/sources/{name}/source/main/versions",
+    # DDLS hangs versions off the object, not source/main (404 there).
+    "DDLS": "/sap/bc/adt/ddic/ddl/sources/{name}/versions",
     "BDEF": "/sap/bc/adt/bo/behaviordefinitions/{name}/source/main/versions",
     "SRVD": "/sap/bc/adt/ddic/srvd/sources/{name}/source/main/versions",
 }
@@ -1425,8 +1645,10 @@ def parse_usage_references(data: bytes) -> list[dict]:
         rattrs = {_localname(k): v for k, v in ref.attrib.items()}
         info = {"name": "", "type": "", "uri": rattrs.get("uri", ""),
                 "package": "", "description": "",
-                "usage": rattrs.get("usageInformation", "")}
+                "usage": rattrs.get("usageInformation", ""), "identifier": ""}
         for child in ref:
+            if _localname(child.tag) == "objectIdentifier":
+                info["identifier"] = (child.text or "").strip()
             if _localname(child.tag) == "adtObject":
                 a = {_localname(k): v for k, v in child.attrib.items()}
                 info["name"] = a.get("name", "")
@@ -1438,6 +1660,123 @@ def parse_usage_references(data: bytes) -> list[dict]:
                         info["package"] = pa.get("name", "")
         if info["name"] or info["uri"]:
             out.append(info)
+    return out
+
+
+def _xml_root(data: bytes):
+    try:
+        return ET.fromstring(data) if data else None
+    except ET.ParseError:
+        return None
+
+
+def _children(el, name: str) -> list:
+    return [c for c in el if _localname(c.tag) == name]
+
+
+def _child_text(el, name: str) -> str:
+    found = _children(el, name)
+    return (found[0].text or "").strip() if found else ""
+
+
+def parse_usage_snippets(data: bytes) -> list[dict]:
+    """usageSnippets result → [{uri, content}], one per line of code found."""
+    root = _xml_root(data)
+    if root is None:
+        return []
+    return [{"uri": s.attrib.get("uri", ""), "content": _child_text(s, "content")}
+            for s in root.iter() if _localname(s.tag) == "codeSnippet"]
+
+
+def snippet_label(uri: str) -> str:
+    """'ZCL_A[testclasses]:10' or 'ZCL_A[method MAIN]:3' for a snippet uri. A
+    line inside a method counts from the METHOD statement (= line 1)."""
+    path, _, frag = uri.partition("#")
+    parts = path.rstrip("/").split("/")
+    if "includes" in parts:
+        name, part = parts[parts.index("includes") - 1], parts[-1]
+    elif path.endswith("/source/main"):
+        name, part = parts[-3], ""
+    else:
+        name, part = parts[-1], ""
+    fields = dict(p.split("=", 1) for p in frag.split(";") if "=" in p)
+    if fields.get("name"):
+        part = f"method {unquote(fields['name'])}"
+    line = fields.get("start", "").split(",")[0]
+    return f"{name.upper()}{f'[{part}]' if part else ''}:{line}"
+
+
+def format_element_info(data: bytes) -> str:
+    """ADT element info → 'TRIPLE (CLAS/OM) level=instance …' plus one line
+    per parameter/component: '  importing IV TYPE I'."""
+    root = _xml_root(data)
+    if root is None:
+        return ""
+
+    def head(el):
+        a = {_localname(k): v for k, v in el.attrib.items()}
+        props = {}
+        for p in _children(el, "properties"):
+            for e in p:
+                key = {_localname(k): v for k, v in e.attrib.items()}.get("key", "")
+                props[key] = (e.text or "").strip()
+        return a.get("name", ""), a.get("type", ""), props
+
+    name, typ, props = head(root)
+    lines = [f"{name}{f' ({typ})' if typ else ''} "
+             + " ".join(f"{k}={v}" for k, v in props.items())]
+    for child in _children(root, "elementInfo"):
+        n, t, p = head(child)
+        kind, abap = p.pop("paramType", t), p.pop("abapType", "")
+        flags = " ".join(k for k, v in p.items() if v == "true")
+        lines.append(f"  {kind} {n} {abap} {flags}".rstrip())
+    return "\n".join(lines).strip()
+
+
+def parse_atc_worklist(data: bytes) -> list[dict]:
+    """ATC worklist → [{object, type, priority, line, check, message}]."""
+    root = _xml_root(data)
+    out = []
+    for obj in (root.iter() if root is not None else []):
+        if _localname(obj.tag) != "object":
+            continue
+        oa = {_localname(k): v for k, v in obj.attrib.items()}
+        for f in obj.iter():
+            if _localname(f.tag) != "finding":
+                continue
+            fa = {_localname(k): v for k, v in f.attrib.items()}
+            m = re.search(r"#start=(\d+)", fa.get("location", ""))
+            out.append({"object": oa.get("name", ""), "type": oa.get("type", ""),
+                        "priority": fa.get("priority", ""),
+                        "line": m.group(1) if m else "",
+                        "check": fa.get("checkTitle", ""),
+                        "message": fa.get("messageTitle", "")})
+    return out
+
+
+def parse_crosstrace(data: bytes, kind: str) -> list[dict]:
+    """Top-level <sxt:activation>/<sxt:trace>/<sxt:record> rows as dicts of
+    their simple child elements; 'components' and 'properties' as lists, and
+    a trace's record count from its recordsSummary."""
+    root = _xml_root(data)
+    if root is None:
+        return []
+    rows = [root] if _localname(root.tag) == kind else _children(root, kind)
+    out = []
+    for el in rows:
+        row = {_localname(c.tag): (c.text or "").strip() for c in el
+               if not len(c)}
+        for comps in _children(el, "components"):
+            row["components"] = [
+                f"{_child_text(c, 'component')}:{_child_text(c, 'traceLevel')}"
+                for c in _children(comps, "component")]
+        for props in _children(el, "properties"):
+            row["properties"] = [
+                f"{_child_text(p, 'key')} {_child_text(p, 'value')}".strip()
+                for p in _children(props, "property")]
+        for summary in _children(el, "recordsSummary"):
+            row["numberOfRecords"] = _child_text(summary, "numberOfRecords")
+        out.append(row)
     return out
 
 
@@ -1552,6 +1891,12 @@ class ADTClient:
         # write needs it, so later reads go back to a stateless session.
         self._stateful_active: dict[str, int] = {}
         self._stateful_lock = threading.Lock()
+        # shortcut: user list read once per system for the process lifetime;
+        # a user added later shows as a bare id until the server restarts.
+        self._users: dict[str, dict[str, str]] = {}
+        # Systems that answered 404/405 to activation/runs: activate in one
+        # request there without asking again.
+        self._no_activation_runs: set[str] = set()
 
     @staticmethod
     def _csrf_key(system: System) -> str:
@@ -1675,7 +2020,7 @@ class ADTClient:
 
     def _post_once(self, system: System, url: str, accept: str, token: str,
                    body: bytes | None, content_type: str | None,
-                   timeout: float | None = None):
+                   timeout: float | None = None, method: str = "POST"):
         kwargs = self._auth_kwargs(system)
         headers = kwargs.pop("headers", {})
         headers["Accept"] = accept
@@ -1687,23 +2032,24 @@ class ADTClient:
             kwargs["content"] = body
         if timeout is not None:
             kwargs["timeout"] = timeout
-        return self._client.post(url, headers=headers, **kwargs)
+        return self._client.request(method, url, headers=headers, **kwargs)
 
     def _post(self, system: System, url: str, accept: str,
               body: bytes | None = None, content_type: str | None = None,
-              timeout: float | None = None):
-        """Low-level POST with auth + accept + cached CSRF token.
+              timeout: float | None = None, method: str = "POST"):
+        """Low-level POST (or PUT/DELETE via method) with auth + accept +
+        cached CSRF token.
 
         On a 403 that asks for a fresh token, the cache is invalidated and the
-        POST is retried once with a newly fetched token. timeout overrides the
-        client's default for this request only.
+        request is retried once with a newly fetched token. timeout overrides
+        the client's default for this request only.
         """
         resp = self._post_once(system, url, accept, self._csrf_token(system),
-                               body, content_type, timeout)
+                               body, content_type, timeout, method)
         if self._csrf_rejected(resp):
             resp = self._post_once(system, url, accept,
                                    self._csrf_token(system, force=True),
-                                   body, content_type, timeout)
+                                   body, content_type, timeout, method)
         return resp
 
     @staticmethod
@@ -1741,10 +2087,15 @@ class ADTClient:
                 return (f"Error: session expired for system {system.name!r} "
                         f"(got SAML login page) — refresh cookies and retry")
             return resp.text
-        if resp.status_code in (401, 403):
-            return (f"Error: auth failed (HTTP {resp.status_code}) — "
+        if resp.status_code == 401:
+            return (f"Error: auth failed (HTTP 401) — "
                     f"cookie expired or wrong credentials for "
                     f"system {system.name!r}")
+        # A 403 on a GET is this user lacking read authorization for one
+        # object (common for SAP objects on cloud), not a dead session: it
+        # must not abort grep_package or trigger a re-login.
+        if resp.status_code == 403:
+            return f"Error: no authorization to read {label} (HTTP 403)"
         if resp.status_code == 404:
             return f"Error: object not found ({label})"
         return f"Error: HTTP {resp.status_code}: {self._err_text(resp)}"
@@ -2121,10 +2472,22 @@ class ADTClient:
         return result
 
     def search_objects(self, system: System, query: str,
-                       max_results: int = 20) -> list[dict] | str:
+                       max_results: int = 20, object_type: str = "",
+                       user: str = "", released: bool = False
+                       ) -> list[dict] | str:
+        """quickSearch. object_type (CLAS, DDLS…), user (responsible) and
+        released (released under any contract, C0 and key-user-only too)
+        narrow it on the server.
+        packageName is in the URI template too, but VNEXT ignores it."""
         url = (f"{base_url(system.url)}/sap/bc/adt/repository/"
                f"informationsystem/search?operation=quickSearch"
                f"&query={quote(query, safe='*')}&maxResults={max_results}")
+        if object_type:
+            url += f"&objectType={quote(object_type.upper(), safe='/')}"
+        if user:
+            url += f"&userName={quote(user.upper(), safe='')}"
+        if released:
+            url += "&releaseState=released"
         try:
             resp = self._get(system, url, "application/xml")
         except httpx.HTTPError as e:
@@ -2157,7 +2520,8 @@ class ADTClient:
         objs = self.list_package(system, package)
         if isinstance(objs, str):
             return objs
-        sources = [o for o in objs if o["type"] != "DEVC/K" and o["uri"]]
+        sources = [o for o in objs if o["uri"]
+                   and clone_short_type(o["type"]) in SOURCE_TYPES]
         if not sources:
             return f"No source objects in package {package}"
         truncated = len(sources) > max_objects
@@ -2190,7 +2554,8 @@ class ADTClient:
         objs = self.list_package(system, package)
         if isinstance(objs, str):
             return objs
-        sources = [o for o in objs if o["type"] != "DEVC/K" and o["uri"]]
+        sources = [o for o in objs if o["uri"]
+                   and clone_short_type(o["type"]) in SOURCE_TYPES]
         # Local classes (e.g. RAP handlers lhc_*/lsc_*) live in the class
         # includes, not in source/main, so scan those too.
         # (label, uri, is_include). The object itself goes through
@@ -2287,12 +2652,12 @@ class ADTClient:
             label2 = f"{name}@{against.rsplit('/', 2)[0].rsplit('/', 1)[-1]}"
         if src2.startswith("Error:"):
             return src2
-        if src1 == src2:
-            return "Sources are identical"
-        diff = difflib.unified_diff(
+        # Line-based, so a version that differs only in CRLF or the final
+        # newline counts as identical instead of returning an empty diff.
+        diff = list(difflib.unified_diff(
             src1.splitlines(), src2.splitlines(),
-            fromfile=f"{name}@revision", tofile=label2, lineterm="")
-        return "\n".join(diff)
+            fromfile=f"{name}@revision", tofile=label2, lineterm=""))
+        return "\n".join(diff) if diff else "Sources are identical"
 
     # --- Code intelligence (v2 Phase 3) ---
 
@@ -2324,6 +2689,115 @@ class ADTClient:
             return f"Error: object not found ({object_uri})"
         return f"Error: HTTP {resp.status_code}: {self._err_text(resp)}"
 
+    def usage_snippets(self, system: System,
+                       identifiers: list[str]) -> list[dict] | str:
+        """The code line of each where-used hit; identifiers come from
+        find_references (the hits' objectIdentifier)."""
+        ids = "".join(f'<usagereferences:objectIdentifier optional="false">'
+                      f'{html.escape(i)}</usagereferences:objectIdentifier>'
+                      for i in identifiers)
+        body = ('<?xml version="1.0" encoding="ASCII"?>'
+                '<usagereferences:usageSnippetRequest xmlns:usagereferences='
+                '"http://www.sap.com/adt/ris/usageReferences">'
+                f'<usagereferences:objectIdentifiers>{ids}'
+                '</usagereferences:objectIdentifiers>'
+                '<usagereferences:affectedObjects/>'
+                '</usagereferences:usageSnippetRequest>')
+        url = (f"{base_url(system.url)}/sap/bc/adt/repository/"
+               f"informationsystem/usageSnippets?sap-client={system.client}")
+        try:
+            resp = self._post(system, url, "application/*",
+                              body.encode("ascii", "xmlcharrefreplace"),
+                              "application/*")
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        if resp.status_code != 200:
+            return f"Error: HTTP {resp.status_code}: {self._err_text(resp)}"
+        if is_login_page(resp):
+            return (f"Error: session expired for system {system.name!r} "
+                    f"— refresh cookies and retry")
+        return parse_usage_snippets(resp.content)
+
+    def find_definition(self, system: System, object_type: str, name: str,
+                        line: int, symbol: str = "", column: int = -1,
+                        include: str = "", function_group: str | None = None,
+                        implementation: bool = False) -> str:
+        """Where the symbol at (line, symbol|column) is declared (or, with
+        implementation=True, implemented): its uri, the statement there, and
+        ADT's element info (signature, parameter types)."""
+        inc = (include or "").strip().lower()
+        if inc and inc not in CLASS_INCLUDES:
+            return (f"Error: invalid include {include!r}; valid: "
+                    f"{', '.join(sorted(CLASS_INCLUDES))}")
+        try:
+            path = (f"/sap/bc/adt/oo/classes/{name.lower()}/includes/{inc}"
+                    if inc else f"{object_root_path(object_type, name, function_group)}"
+                                f"/source/main")
+        except ValueError as e:
+            return f"Error: {e}"
+        base = base_url(system.url)
+        q = f"sap-client={system.client}&sap-language={system.language}"
+        src = self._fetch_source(system, f"{base}{path}?{q}",
+                                 f"{object_type.upper()} {name.upper()}")
+        if src.startswith("Error:"):
+            return src
+        lines = src.split("\n")
+        if not 1 <= line <= len(lines):
+            return f"Error: line {line} is outside 1..{len(lines)}"
+        text = lines[line - 1]
+        want = (symbol or "").strip()
+        if want:
+            # Inside the word: on its first character SAP may resolve the
+            # token before it instead (measured on VNEXT). Every whole-word
+            # hit is a candidate — the first may sit in a string template.
+            cols = [m.start() + len(want) // 2 for m in re.finditer(
+                rf"(?<!\w){re.escape(want)}(?!\w)", text, re.IGNORECASE)]
+            if not cols:
+                return f"Error: {want!r} is not on line {line}: {text.strip()[:80]}"
+        elif column >= 0:
+            cols = [column]
+        else:
+            return "Error: pass symbol= (a name on that line) or column= (0-based)"
+        body = src.encode("utf-8")
+        flt = "implementation" if implementation else "definition"
+        try:
+            for col in cols:
+                at = quote(f"{path}#start={line},{col}", safe="")
+                nav = self._post(system, f"{base}/sap/bc/adt/navigation/target"
+                                 f"?uri={at}&filter={flt}&{q}", "application/*",
+                                 body, "text/plain")
+                m = re.search(r'adtcore:uri="([^"]+)"', nav.text)
+                if nav.status_code == 200 and m:
+                    break
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        if nav.status_code != 200 or not m:
+            why = self._err_text(nav) if nav.status_code != 200 else "empty answer"
+            return f"Error: no {flt} found ({why})"
+        target = html.unescape(m.group(1))
+        tpath, _, tfrag = target.partition("#")
+        tm = re.search(r"start=(\d+)", tfrag)
+        tline = int(tm.group(1)) if tm else 1
+        tsrc = (src if tpath.lower() == path.lower()
+                else self._fetch_source(system, f"{base}{tpath}?{q}", tpath))
+        out = [f"{flt}: {target}"]
+        if not tsrc.startswith("Error:"):
+            tl = tsrc.split("\n")
+            for i in range(tline - 1, min(len(tl), tline + 14)):
+                out.append(f"{i + 1:>5}  {tl[i].rstrip()}")
+                if tl[i].rstrip().endswith("."):
+                    break
+        try:
+            info = self._post(system, f"{base}/sap/bc/adt/abapsource/"
+                              f"codecompletion/elementinfo?uri={at}&{q}",
+                              "application/*", body, "text/plain")
+            text = format_element_info(info.content) if info.status_code == 200 else ""
+            if text:
+                out += ["", text]
+        except httpx.HTTPError:
+            pass  # element info only adds detail; the definition is the answer
+        return "\n".join(out)
+
     # --- CDS analysis (v2 Phase 4) ---
 
     def cds_dependencies(self, system: System, ddls_name: str) -> list[dict] | str:
@@ -2332,6 +2806,26 @@ class ADTClient:
         if source.startswith("Error:"):
             return source
         return parse_cds_dependencies(source)
+
+    def cds_dependency_tree(self, system: System, ddls_name: str) -> str:
+        """Whole SQL dependency tree of a CDS view, as SAP's Dependency
+        Analyzer computes it (FROM/JOIN, every level; no associations)."""
+        url = (f"{base_url(system.url)}/sap/bc/adt/ddic/ddl/dependencies/"
+               f"graphdata?ddlsourceName={quote(ddls_name.upper(), safe='')}"
+               f"&sap-client={system.client}")
+        try:
+            resp = self._get(system, url, "*/*")
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        if is_login_page(resp):
+            return (f"Error: session expired for system {system.name!r} "
+                    f"— refresh cookies and retry")
+        if resp.status_code != 200:
+            return f"Error: HTTP {resp.status_code}: {self._err_text(resp)}"
+        tree = parse_dependency_graph(resp.content)
+        if tree is None:
+            return "Error: dependency graph not understood"
+        return render_dependency_tree(tree)
 
     # --- Syntax check (ABAP check run) ---
 
@@ -2537,20 +3031,29 @@ class ADTClient:
                  if self.is_inactive(info, root_path, inactive) else "active")
         if not isinstance(inactive, set):
             state += "  (inactive list unavailable; from metadata only)"
+        names = self.user_names(system)
+
+        def who(user: str) -> str:
+            return f"{user} ({names[user]})" if names.get(user) else user or "?"
+
         desc = f"  {info['description']}" if info["description"] else ""
         lines = [f"{ot} {info['name'] or name.upper()}{desc}",
                  f"package:  {info['package'] or '(none)'}",
                  f"status:   {state}",
                  f"changed:  {local_time(info['changed_at'])} by "
-                 f"{info['changed_by'] or '?'}",
+                 f"{who(info['changed_by'])}",
                  f"created:  {local_time(info['created_at'])[:10]} by "
-                 f"{info['created_by'] or '?'}"]
+                 f"{who(info['created_by'])}"]
         if info["responsible"] and info["responsible"] != info["created_by"]:
-            lines.append(f"owner:    {info['responsible']}")
+            lines.append(f"owner:    {who(info['responsible'])}")
+        for t in self.object_transports(system, root_path):
+            status = TRANSPORT_STATUS.get(t["status"], t["status"])
+            lines.append(f"transport: {t['number']} ({status}, "
+                         f"{who(t['owner'])}) {t['description']}".rstrip())
         if info["includes"]:
             lines.append("includes:")
             lines += [f"  {i['role']:<16}{local_time(i['changed_at'])} by "
-                      f"{i['changed_by'] or '?'}"
+                      f"{who(i['changed_by'])}"
                       + (f"  hash={sums[i['role']]}" if i["role"] in sums
                          else "")
                       + ("  INACTIVE" if i["version"] == "inactive" else "")
@@ -2791,6 +3294,81 @@ class ADTClient:
                     lines.append(f"        {d}")
         return "\n".join(lines)
 
+    # --- ATC (ABAP Test Cockpit) ---
+
+    def run_atc(self, system: System,
+                refs: list[tuple[str, str, str | None]] | None = None,
+                package: str = "", variant: str = "", max_findings: int = 100,
+                timeout: int = 300) -> str:
+        """Run ATC on objects or a package: create a worklist, run it, read
+        the findings. variant "" = the system's check variant (on ABAP Cloud
+        ABAP_CLOUD_DEVELOPMENT_DEFAULT). Measured on VNEXT: package
+        ZRAP_SE16N 19s; ZVNEXT_003 ran past 300s."""
+        base = base_url(system.url)
+        q = f"sap-client={system.client}"
+        try:
+            uris = ([f"/sap/bc/adt/packages/{quote(package.lower(), safe='')}"]
+                    if package else [object_root_path(t, n, fg)
+                                     for t, n, fg in refs or []])
+        except ValueError as e:
+            return f"Error: {e}"
+        if not uris:
+            return "Error: pass object_type+name, objects=[…] or package="
+        try:
+            if not variant:
+                cust = self._get(system, f"{base}/sap/bc/adt/atc/customizing?{q}",
+                                 "application/xml")
+                m = re.search(r'name="systemCheckVariant" value="([^"]+)"',
+                              cust.text)
+                variant = m.group(1) if m else "DEFAULT"
+            wl = self._post(system, f"{base}/sap/bc/adt/atc/worklists?checkVariant="
+                            f"{quote(variant, safe='')}&{q}", "text/plain")
+            if wl.status_code != 200 or is_login_page(wl):
+                return (f"Error: ATC worklist failed (HTTP {wl.status_code}): "
+                        f"{self._err_text(wl)}")
+            wid = wl.text.strip()
+            refs_xml = "".join(f'<adtcore:objectReference adtcore:uri='
+                               f'"{html.escape(u)}"/>' for u in uris)
+            body = ('<?xml version="1.0" encoding="UTF-8"?>'
+                    f'<atc:run maximumVerdicts="{int(max_findings)}" '
+                    'xmlns:atc="http://www.sap.com/adt/atc">'
+                    '<objectSets xmlns:adtcore="http://www.sap.com/adt/core">'
+                    '<objectSet kind="inclusive"><adtcore:objectReferences>'
+                    f'{refs_xml}</adtcore:objectReferences></objectSet>'
+                    '</objectSets></atc:run>')
+            try:
+                run = self._post(system, f"{base}/sap/bc/adt/atc/runs?worklistId="
+                                 f"{wid}&{q}", "application/xml", body.encode(),
+                                 "application/xml", timeout=timeout)
+            except httpx.TimeoutException:
+                return (f"Error: ATC still running after {timeout}s (it may "
+                        f"finish on SAP) — retry with a larger timeout or "
+                        f"fewer objects")
+            if run.status_code != 200:
+                return (f"Error: ATC run failed (HTTP {run.status_code}): "
+                        f"{self._err_text(run)}")
+            res = self._get(system, f"{base}/sap/bc/adt/atc/worklists/{wid}"
+                            f"?includeExemptedFindings=false&{q}",
+                            "application/atc.worklist.v1+xml")
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        if res.status_code != 200:
+            return (f"Error: ATC result failed (HTTP {res.status_code}): "
+                    f"{self._err_text(res)}")
+        found = sorted(parse_atc_worklist(res.content),
+                       key=lambda f: (f["priority"], f["object"],
+                                      int(f["line"] or 0)))
+        stats = re.search(r"FINDING_STATS</[^>]+>\s*<[^>]*description>([\d,]+)<",
+                          run.text)
+        head = (f"ATC {variant}: {len(found)} finding(s)"
+                + (f" (priority 1,2,3 = {stats.group(1)})" if stats else ""))
+        lines = [head] + [f"P{f['priority']} {f['type']} {f['object']}:{f['line']}"
+                          f"  {f['check']}: {f['message']}"
+                          for f in found[:max_findings]]
+        if len(found) > max_findings:
+            lines.append(f"… {len(found) - max_findings} more (raise max_findings)")
+        return "\n".join(lines)
+
     # --- Data preview (CDS view / Open SQL) ---
 
     def data_preview_rows(self, system: System, query: str,
@@ -2992,6 +3570,210 @@ class ADTClient:
                     f"{a['db_time']/1000:8.1f} {a['ratio']:5.1f}%")
         return "\n".join(out)
 
+    def abap_user(self, system: System) -> str:
+        """The ABAP user behind the session (CB…), not the IAS login; "" if
+        the tenant does not say."""
+        try:
+            resp = self._get(system, f"{base_url(system.url)}{SYSTEM_INFO}"
+                             f"?sap-client={system.client}", SYSTEM_INFO_CT)
+            return str(json.loads(resp.text).get("userName", "")).upper()
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return ""
+
+    # --- ABAP Cross Trace (RAP / SADL / Gateway runtime trace) ---
+
+    XT_BASE = "/sap/bc/adt/crosstrace"
+    XT_ACT_CT = "application/vnd.sap.adt.crosstrace.activations.v1+xml"
+
+    def crosstrace_start(self, system: System, components: list[str],
+                         request_type: str = "", user: str = "",
+                         level: int = 2, max_traces: int = 3,
+                         expires_minutes: int = 60,
+                         description: str = "adt-mcp") -> str:
+        """Arm a cross trace for one user's next requests (no breakpoint, the
+        request runs through). Then run the workload and crosstrace_read."""
+        user = (user or self.abap_user(system)).upper()
+        if not user:
+            return "Error: could not read the ABAP user; pass user="
+        now = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0)
+        iso = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+        comps = "".join(f"<sxt:component><sxt:component>{html.escape(c)}"
+                        f"</sxt:component><sxt:traceLevel>{int(level)}"
+                        f"</sxt:traceLevel></sxt:component>" for c in components)
+        # The element order is the schema's (traces.xsd); SAP skips an element
+        # it does not expect at that place without saying so.
+        body = ('<?xml version="1.0" encoding="UTF-8"?><sxt:activation '
+                'xmlns:sxt="http://www.sap.com/adt/crosstrace/traces">'
+                '<sxt:activationId></sxt:activationId>'
+                f'<sxt:deletionTime>{iso(now + _dt.timedelta(minutes=expires_minutes))}'
+                f'</sxt:deletionTime><sxt:description>{html.escape(description)}'
+                '</sxt:description><sxt:enabled>true</sxt:enabled>'
+                f'<sxt:userFilter>{html.escape(user)}</sxt:userFilter>'
+                '<sxt:serverFilter></sxt:serverFilter>'
+                f'<sxt:requestTypeFilter>{html.escape(request_type)}'
+                '</sxt:requestTypeFilter><sxt:requestNameFilter>'
+                '</sxt:requestNameFilter><sxt:sensitiveDataAllowed>false'
+                '</sxt:sensitiveDataAllowed><sxt:createUser></sxt:createUser>'
+                f'<sxt:createTime>{iso(now)}</sxt:createTime>'
+                f'<sxt:changeUser></sxt:changeUser><sxt:changeTime>{iso(now)}'
+                f'</sxt:changeTime><sxt:components>{comps}</sxt:components>'
+                f'<sxt:maxNumberOfTraces>{int(max_traces)}</sxt:maxNumberOfTraces>'
+                '</sxt:activation>')
+        try:
+            resp = self._post(system, f"{base_url(system.url)}{self.XT_BASE}"
+                              f"/activations?sap-client={system.client}",
+                              self.XT_ACT_CT, body.encode("utf-8"), self.XT_ACT_CT)
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        rows = parse_crosstrace(resp.content, "activation")
+        if resp.status_code != 200 or not rows:
+            return (f"Error: cross trace activation failed (HTTP "
+                    f"{resp.status_code}): {self._err_text(resp)}")
+        a = rows[0]
+        return (f"OK: cross trace armed, activation {a.get('activationId')}\n"
+                f"  user {user}, request type {request_type or 'any'}, level "
+                f"{level}, up to {max_traces} trace(s), until "
+                f"{a.get('deletionTime')}\n  components: "
+                f"{', '.join(a.get('components', []))}\n"
+                f"→ run the workload, then crosstrace_read; crosstrace_stop "
+                f"when done")
+
+    def crosstrace_stop(self, system: System, activation_id: str = "") -> str:
+        """Delete one activation, or every activation this user created."""
+        base = f"{base_url(system.url)}{self.XT_BASE}/activations"
+        try:
+            if activation_id:
+                ids = [activation_id]
+            else:
+                me = self.abap_user(system)
+                acts = parse_crosstrace(self._get(
+                    system, f"{base}?sap-client={system.client}",
+                    self.XT_ACT_CT).content, "activation")
+                ids = [a["activationId"] for a in acts
+                       if a.get("createUser", "").upper() == me]
+            for ident in ids:
+                resp = self._post(system, f"{base}/{quote(ident, safe='')}"
+                                  f"?sap-client={system.client}", "*/*",
+                                  method="DELETE")
+                if resp.status_code >= 300:
+                    return (f"Error: deleting activation {ident} failed (HTTP "
+                            f"{resp.status_code}): {self._err_text(resp)}")
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        return (f"OK: deleted {len(ids)} cross trace activation(s); recorded "
+                f"traces stay until their deletion time")
+
+    def crosstrace_read(self, system: System, trace_id: str = "",
+                        user: str = "", max_records: int = 200) -> str:
+        """No trace_id: activations + traces of the user. A trace_id: its
+        request and records (component, object, procedure, message)."""
+        base = f"{base_url(system.url)}{self.XT_BASE}"
+        q = f"sap-client={system.client}"
+        traces_ct = "application/vnd.sap.adt.crosstrace.traces.v1+xml"
+        try:
+            if not trace_id:
+                me = (user or self.abap_user(system)).upper()
+                acts = parse_crosstrace(self._get(
+                    system, f"{base}/activations?{q}", self.XT_ACT_CT).content,
+                    "activation")
+                traces = parse_crosstrace(self._get(
+                    system, f"{base}/traces?traceUser={quote(me)}&{q}",
+                    traces_ct).content, "trace")
+                lines = [f"Activations ({len(acts)}):"]
+                lines += [f"  {a.get('activationId')}  user {a.get('userFilter') or '*'}"
+                          f" type {a.get('requestTypeFilter') or 'any'}  traces "
+                          f"{a.get('numberOfTraces', '0')}/{a.get('maxNumberOfTraces', '?')}"
+                          f"  until {a.get('deletionTime')}  "
+                          f"{', '.join(a.get('components', []))}" for a in acts]
+                lines.append(f"Traces of {me} ({len(traces)}), newest last:")
+                lines += [f"  {t.get('traceId')}  {t.get('creationTime', '')[:19]}"
+                          f"  type {t.get('requestType')}  records "
+                          f"{t.get('numberOfRecords', '?')}  {t.get('requestName')}"
+                          for t in traces]
+                return "\n".join(lines)
+            head = parse_crosstrace(self._get(
+                system, f"{base}/traces/{quote(trace_id, safe='')}?{q}",
+                traces_ct).content, "trace")
+            recs = parse_crosstrace(self._get(
+                system, f"{base}/traces/{quote(trace_id, safe='')}/records?{q}",
+                "application/vnd.sap.adt.crosstrace.records.v1+xml").content,
+                "record")
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        if not head:
+            return f"Error: trace {trace_id} not found"
+        t = head[0]
+        lines = [f"Trace {trace_id}: {t.get('creationTime', '')[:19]} user "
+                 f"{t.get('user')} type {t.get('requestType')} "
+                 f"{t.get('requestName')}"]
+        lines += [f"  {p}" for p in t.get("properties", [])]
+        lines.append(f"Records ({len(recs)}):")
+        lines += [f"  {r.get('recordNumber'):>4} <{r.get('parentNumber', '-'):>4}"
+                  f" L{r.get('traceLevel')} {r.get('traceComponent', '')} "
+                  f"{r.get('traceObject', '')} {r.get('traceProcedure', '')}: "
+                  f"{r.get('message', '')}".rstrip()
+                  for r in recs[:max_records]]
+        if len(recs) > max_records:
+            lines.append(f"  … {len(recs) - max_records} more (raise max_records)")
+        return "\n".join(lines)
+
+    # --- SQL trace (ST05) ---
+
+    ST05_STATE = "/sap/bc/adt/st05/trace/state"
+    ST05_CT = "application/vnd.sap.adt.perf.trace.state.v1+xml"
+
+    def sql_trace(self, system: System, action: str = "status",
+                  user: str = "") -> str:
+        """ST05 SQL trace: action on (for one user) | off | status. ADT only
+        switches it; the records are analysed in the Fiori app the reply
+        links (SQL Trace Analysis)."""
+        act = (action or "status").strip().lower()
+        if act not in ("on", "off", "status"):
+            return "Error: action must be on, off or status"
+        base = base_url(system.url)
+        url = f"{base}{self.ST05_STATE}?sap-client={system.client}"
+        try:
+            state = self._get(system, url, self.ST05_CT)
+            if state.status_code != 200 or is_login_page(state):
+                return (f"Error: SQL trace state failed (HTTP "
+                        f"{state.status_code}): {self._err_text(state)}")
+            text = state.text
+            if act != "status":
+                who = (user or self.abap_user(system)).upper() if act == "on" else ""
+                text = re.sub(r"<ts:sqlOn>\w+</ts:sqlOn>",
+                              f"<ts:sqlOn>{'true' if act == 'on' else 'false'}"
+                              f"</ts:sqlOn>", text)
+                text = re.sub(r"<ts:traceUser\s*/>|<ts:traceUser>[^<]*</ts:traceUser>",
+                              f"<ts:traceUser>{html.escape(who)}</ts:traceUser>",
+                              text)
+                state = self._post(system, url, self.ST05_CT,
+                                   text.encode("utf-8"), self.ST05_CT,
+                                   method="PUT")
+                if state.status_code != 200:
+                    return (f"Error: switching the SQL trace failed (HTTP "
+                            f"{state.status_code}): {self._err_text(state)}")
+                text = state.text
+            link = re.search(r"<td:uri>([^<]+)</td:uri>", self._get(
+                system, f"{base}/sap/bc/adt/st05/trace/directory"
+                f"?sap-client={system.client}", "*/*").text)
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        lines = []
+        for inst in re.findall(r"<ts:traceStateInstance>.*?</ts:traceStateInstance>",
+                               text, re.S):
+            def get(tag, inst=inst):
+                m = re.search(rf"<ts:{tag}>([^<]*)<", inst)
+                return m.group(1) if m else ""
+            on = get("sqlOn") == "true"
+            who = f" for user {get('traceUser')}" if on else ""
+            lines.append(f"{get('instance')}: SQL trace {'ON' if on else 'off'}"
+                         f"{who} (changed {get('modificationDateTime')[:19]} "
+                         f"by {get('modificationUser')})")
+        if link:
+            lines.append(f"analyse in Fiori (SQL Trace Analysis): "
+                         f"{html.unescape(link.group(1))}")
+        return "\n".join(lines) or "Error: no trace state returned"
+
     # --- Runtime dumps (ST22 short dumps) ---
 
     DUMPS_BASE = "/sap/bc/adt/runtime/dumps"
@@ -3125,12 +3907,12 @@ class ADTClient:
         contracts = [c for c in st["contracts"]
                      if c["state"] or c["cloud"] or c["keyUser"]
                      or c["successors"]]
-        cloud_ok = any(c["cloud"] and c["state"] == "RELEASED"
-                       for c in contracts)
+        usable, note = cloud_release(contracts)
         head = (f"{obj.get('name', name.upper())} "
                 f"({obj.get('type', object_type.upper())}) - "
-                + ("RELEASED for ABAP Cloud" if cloud_ok
-                   else "NOT released for ABAP Cloud"))
+                + ("RELEASED for use in ABAP Cloud (C1)" if usable
+                   else "NOT released for use in ABAP Cloud code"
+                   + (f" ({note})" if note else "")))
         lines = [head]
         if not contracts:
             lines.append("  (no release contracts)")
@@ -3176,14 +3958,14 @@ class ADTClient:
         contracts = [c for c in parse_release_state(resp.content)["contracts"]
                      if c["state"] or c["cloud"] or c["keyUser"]
                      or c["successors"]]
-        released = [c["contract"] for c in contracts
-                    if c["cloud"] and c["state"] == "RELEASED"]
-        if released:
-            return f"{label} RELEASED {','.join(released)}"
+        usable, note = cloud_release(contracts)
+        if usable:
+            return f"{label} RELEASED C1"
         states = ",".join(sorted({c["state"] for c in contracts
                                   if c["state"]})) or "none"
         succ = sorted({s for c in contracts for s in c["successors"]})
-        line = f"{label} NOT RELEASED (state: {states})"
+        line = (f"{label} NOT RELEASED (state: {states})"
+                + (f" — {note}" if note else ""))
         if succ:
             line += f"\n  successors: {', '.join(succ)}"
         return line
@@ -3305,8 +4087,12 @@ class ADTClient:
         Reads the CTS transport organizer tree. Each line shows the request
         number to pass as `transport` to create_object/update_source.
         """
+        # Without the user's search configuration, newer systems (seen on
+        # VNEXT) answer an empty tree even when requests are open.
+        cfg = self._transport_config_uri(system)
+        query = f"&targets=true&configUri={quote(cfg, safe='')}" if cfg else ""
         url = (f"{base_url(system.url)}{self.TRANSPORTS_BASE}"
-               f"?sap-client={system.client}")
+               f"?sap-client={system.client}{query}")
         try:
             resp = self._get(system, url, self._TR_TREE_ACCEPT)
         except httpx.HTTPError as e:
@@ -3319,7 +4105,9 @@ class ADTClient:
         if is_login_page(resp):
             return (f"Error: session expired for system {system.name!r} "
                     f"— refresh cookies and retry")
-        rows = parse_transports(resp.content)
+        # The configuration may also list released requests.
+        rows = [r for r in parse_transports(resp.content)
+                if r["status"] in ("D", "L")]
         if not rows:
             return "No open transport requests."
         lines = [f"Open transport requests ({len(rows)}):"]
@@ -3328,6 +4116,22 @@ class ADTClient:
                 f"  {r['number']}  [{r['type']}/{r['status']}] "
                 f"{r['owner'] or '?':<12}  {r['description']}")
         return "\n".join(lines)
+
+    def _transport_config_uri(self, system: System) -> str | None:
+        """URI of the user's transport search configuration (the one Eclipse's
+        Transport Organizer saves), or None when there is none."""
+        url = (f"{base_url(system.url)}{self.TRANSPORTS_BASE}/searchconfiguration"
+               f"/configurations?sap-client={system.client}")
+        try:
+            resp = self._get(system, url,
+                             "application/vnd.sap.adt.configurations.v1+xml")
+        except httpx.HTTPError:
+            return None
+        # The id ends the configuration's href: ".../configurations?...JA/<id>"
+        m = (re.search(rb'/([0-9A-Fa-f]{32})"', resp.content)
+             if resp.status_code == 200 else None)
+        return (f"{self.TRANSPORTS_BASE}/searchconfiguration/configurations/"
+                f"{m.group(1).decode()}" if m else None)
 
     def create_transport(self, system: System, description: str) -> str:
         """Create a workbench transport request; return its new number.
@@ -3362,6 +4166,276 @@ class ADTClient:
         if not number:
             return f"Error: created but no request number returned: {self._err_text(resp)}"
         return f"OK: created transport {number} ({description})"
+
+    TC_ACCEPT = ("application/vnd.sap.as+xml;charset=UTF-8;"
+                 "dataname=com.sap.adt.transport.service.checkData")
+    TC_TYPE = ("application/vnd.sap.as+xml; charset=UTF-8; "
+               "dataname=com.sap.adt.transport.service.checkData")
+
+    def transport_check(self, system: System, package: str,
+                        uri: str) -> dict | str:
+        """What CTS says about putting `uri` into `package` — the call behind
+        Eclipse's "select transport request" dialog. A POST, but it changes
+        nothing. Returns parse_transport_check's dict or an error."""
+        body = (f'<?xml version="1.0" encoding="UTF-8"?>'
+                f'<asx:abap xmlns:asx="http://www.sap.com/abapxml" '
+                f'version="1.0"><asx:values><DATA><PGMID/><OBJECT/>'
+                f'<OBJECTNAME/><DEVCLASS>{html.escape(package.upper())}'
+                f'</DEVCLASS><SUPER_PACKAGE/><RECORD_CHANGES/>'
+                f'<OPERATION>I</OPERATION><URI>{html.escape(uri)}</URI>'
+                f'</DATA></asx:values></asx:abap>')
+        url = (f"{base_url(system.url)}/sap/bc/adt/cts/transportchecks"
+               f"?sap-client={system.client}")
+        try:
+            resp = self._post(system, url, self.TC_ACCEPT,
+                              body.encode("utf-8"), self.TC_TYPE)
+        except httpx.HTTPError as e:
+            return f"Error: transport check failed: {e}"
+        if resp.status_code != 200 or is_login_page(resp):
+            return (f"Error: transport check failed (HTTP "
+                    f"{resp.status_code}): {self._err_text(resp)}")
+        return (parse_transport_check(resp.content)
+                or "Error: transport check answer not understood")
+
+    def object_transports(self, system: System, root_path: str) -> list[dict]:
+        """Requests the object is recorded in; [] when none or unreadable."""
+        url = (f"{base_url(system.url)}/sap/bc/adt/repository/"
+               f"informationsystem/objectproperties/transports"
+               f"?uri={quote(root_path.lower(), safe='')}"
+               f"&sap-client={system.client}")
+        try:
+            resp = self._get(system, url, "*/*")
+        except httpx.HTTPError:
+            return []
+        if resp.status_code != 200 or is_login_page(resp):
+            return []
+        return parse_object_transports(resp.content)
+
+    # --- Users ---
+
+    def _read_users(self, system: System) -> dict[str, str] | str:
+        key = self._csrf_key(system)
+        if key in self._users:
+            return self._users[key]
+        url = (f"{base_url(system.url)}/sap/bc/adt/system/users"
+               f"?querystring=*&maxcount=5000&sap-client={system.client}")
+        try:
+            # application/atom+xml gets 406; the feed comes back for */*.
+            resp = self._get(system, url, "*/*")
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        if is_login_page(resp):
+            return (f"Error: session expired for system {system.name!r} "
+                    f"— refresh cookies and retry")
+        if resp.status_code != 200:
+            return f"Error: HTTP {resp.status_code}: {self._err_text(resp)}"
+        self._users[key] = parse_users(resp.content)
+        return self._users[key]
+
+    def user_names(self, system: System) -> dict[str, str]:
+        """{user id: full name}; {} when the list cannot be read."""
+        users = self._read_users(system)
+        return users if isinstance(users, dict) else {}
+
+    def find_users(self, system: System, query: str = "",
+                   max_results: int = 20) -> str:
+        """Users whose id or name contains `query`, ignoring case and
+        Vietnamese accents. system/users itself only matches ids."""
+        users = self._read_users(system)
+        if isinstance(users, str):
+            return users
+        q = fold_text(query)
+        hits = [(u, n) for u, n in sorted(users.items())
+                if q in fold_text(u) or q in fold_text(n)]
+        if not hits:
+            return f"No user matches {query!r} ({len(users)} users on the system)"
+        lines = [f"{u}  {n}" for u, n in hits[:max_results]]
+        if len(hits) > max_results:
+            lines.append(f"... {len(hits) - max_results} more; narrow the query")
+        return "\n".join(lines)
+
+    # --- Service binding publish ---
+
+    # Publish and unpublish each took ~130 s on VNEXT.
+    PUBLISH_TIMEOUT = 300.0
+
+    def _read_binding(self, system: System, name: str) -> dict | str:
+        """parse_service_binding of the SRVB, or an error."""
+        try:
+            resp = self._get(
+                system, self.object_root_url(system, "SRVB", name),
+                "application/vnd.sap.adt.businessservices.servicebinding.v2+xml")
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        if resp.status_code != 200 or is_login_page(resp):
+            return (f"Error: reading SRVB {name.upper()} failed (HTTP "
+                    f"{resp.status_code}): {self._err_text(resp)}")
+        try:
+            return parse_service_binding(resp.content)
+        except ET.ParseError:
+            return f"Error: SRVB {name.upper()} metadata not understood"
+
+    def _service_url(self, system: System, kind: str, srvb: str,
+                     service: str, version: str, srvd: str) -> str:
+        """The published service URL SAP reports, or "" if unreadable.
+        Without srvdname the answer carries no service details."""
+        url = (f"{base_url(system.url)}/sap/bc/adt/businessservices/{kind}/"
+               f"{quote(srvb, safe='')}?servicename={quote(service, safe='')}"
+               f"&serviceversion={quote(version, safe='')}"
+               f"&srvdname={quote(srvd, safe='')}")
+        try:
+            resp = self._get(system, url, "*/*")
+        except httpx.HTTPError:
+            return ""
+        m = re.search(r'serviceUrl="([^"]+)"', resp.text or "")
+        return m.group(1) if resp.status_code == 200 and m else ""
+
+    def publish_service_binding(self, system: System, name: str,
+                                unpublish: bool = False) -> str:
+        """Publish (or unpublish) an OData V2/V4 service binding — Eclipse's
+        Publish / Unpublish button."""
+        if not system.allow_write:
+            return check_write(system, "")
+        pkg, perr = self._package_of(system, "SRVB", name)
+        if perr:
+            return perr
+        gate = check_write(system, pkg or "", name)
+        if gate:
+            return gate
+        srvb = name.upper()
+        b = self._read_binding(system, name)
+        if isinstance(b, str):
+            return b
+        if b["type"] != "ODATA" or b["version"] not in ("V2", "V4"):
+            return (f"Error: only OData V2/V4 bindings can be published; SRVB "
+                    f"{srvb} is {b['type'] or '?'} {b['version']}".rstrip())
+        action = "unpublish" if unpublish else "publish"
+        kind = "odatav4" if b["version"] == "V4" else "odatav2"
+        service = b["service"] or srvb
+        version = b["service_version"] or "0001"
+
+        def done(text: str) -> str:
+            if unpublish:
+                return text
+            url = self._service_url(system, kind, srvb, service, version,
+                                    b["srvd"])
+            return text + (f"\nservice URL: {url} (answers about a minute "
+                           f"after publishing)" if url else "")
+
+        if b["published"] != unpublish:
+            return done(f"OK: SRVB {srvb} is already {action}ed")
+        url = (f"{base_url(system.url)}/sap/bc/adt/businessservices/{kind}/"
+               f"{action}jobs?servicename={quote(service, safe='')}"
+               f"&serviceversion={quote(version, safe='')}")
+        body = (f'<?xml version="1.0" encoding="UTF-8"?>'
+                f'<adtcore:objectReferences '
+                f'xmlns:adtcore="http://www.sap.com/adt/core">'
+                f'<adtcore:objectReference adtcore:uri='
+                f'"{object_root_path("SRVB", name)}" adtcore:name="{srvb}"/>'
+                f'</adtcore:objectReferences>')
+        try:
+            resp = self._post(system, url, "application/vnd.sap.as+xml",
+                              body.encode("utf-8"), "application/xml",
+                              timeout=self.PUBLISH_TIMEOUT)
+        except httpx.TimeoutException:
+            # SAP keeps going after our timeout: judge by the binding's state.
+            for i in range(self.ACTIVATION_POLLS):
+                b = self._read_binding(system, name)
+                if isinstance(b, dict) and b["published"] != unpublish:
+                    return done(f"OK: {action}ed SRVB {srvb} (SAP finished "
+                                f"after the request timed out)")
+                if i < self.ACTIVATION_POLLS - 1:
+                    time.sleep(self.ACTIVATION_POLL_SECONDS)
+            return (f"Error: {action} of SRVB {srvb} timed out after "
+                    f"{self.PUBLISH_TIMEOUT:.0f}s and is not done yet. SAP may "
+                    f"still be working: call publish_service_binding again "
+                    f"later, it reports the state without repeating the job.")
+        except httpx.HTTPError as e:
+            return f"Error: {action} request failed: {e}"
+        severity, text = parse_publish_result(resp.content)
+        if (resp.status_code != 200 or is_login_page(resp)
+                or severity.upper() in ("ERROR", "E", "ABORT", "A")):
+            return (f"Error: {action} of SRVB {srvb} failed (HTTP "
+                    f"{resp.status_code}): {text or self._err_text(resp)}")
+        return done(f"OK: {action}ed {service} {version} ({kind}, SRVB {srvb})"
+                    + (f" — {text}" if text else ""))
+
+    # --- Application jobs (catalog SAJC / template SAJT) ---
+
+    def job_catalog(self, system: System, name: str) -> str:
+        """The job catalog of a job class, catalog or template: the class,
+        each parameter with its title and the template's default value —
+        the JSON run_http's job service expects."""
+        base = base_url(system.url)
+        q = f"sap-client={system.client}"
+
+        def read(kind: str, obj: str) -> dict | None:
+            r = self._get(system, f"{base}/sap/bc/adt/applicationjob/{kind}/"
+                          f"{quote(obj.lower(), safe='')}/source/main?{q}",
+                          "application/json")
+            if r.status_code != 200 or is_login_page(r):
+                return None
+            try:
+                return json.loads(r.text)
+            except ValueError:
+                return None
+
+        def catalog_of(tpl: dict) -> str:
+            return tpl.get("generalInformation", {}).get("catalogName", "")
+
+        try:
+            cname, cat, tpl = name.upper(), read("catalogs", name), None
+            if cat is None and (tpl := read("templates", name)):
+                cname = catalog_of(tpl).upper()
+                cat = read("catalogs", cname)
+            pkg = ""
+            if cat is None:
+                # A job class: its catalog normally sits in the class's package.
+                kind, info = self.object_info(system, "CLAS", name)
+                if kind != "exists":
+                    return (info if kind == "error" else
+                            f"Error: {name.upper()} is no job catalog, template "
+                            f"or class")
+                pkg = info.get("package", "")
+                objs = self.list_package(system, pkg) if pkg else []
+                if isinstance(objs, str):
+                    return objs
+                for o in objs:
+                    if o["type"].startswith("SAJC"):
+                        c = read("catalogs", o["name"])
+                        if c and c.get("generalInformation", {}).get(
+                                "className", "").upper() == name.upper():
+                            cname, cat = o["name"].upper(), c
+                            break
+                if cat is None:
+                    return (f"Error: no job catalog for class {name.upper()} in "
+                            f"package {pkg or '?'} (search_objects with the "
+                            f"catalog name finds one elsewhere)")
+                for o in objs:
+                    if o["type"].startswith("SAJT") and tpl is None:
+                        t = read("templates", o["name"])
+                        if t and catalog_of(t).upper() == cname:
+                            tpl = t
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        cls = cat.get("generalInformation", {}).get("className", "")
+        defaults = {}
+        for p in (tpl or {}).get("parameters", {}).get("singleValueParameters", []):
+            defaults[p.get("name", "")] = repr(p.get("value", ""))
+        for p in (tpl or {}).get("parameters", {}).get("valueRangesParameters", []):
+            defaults[p.get("name", "")] = json.dumps(p.get("valueRanges", []))
+        lines = [f"SAJC {cname} — {cat.get('header', {}).get('description', '')}",
+                 f"  class: {cls}"]
+        if tpl:
+            lines.append(f"  template: {tpl.get('header', {}).get('description', '')}")
+        lines.append("  parameters (name, title, template default):")
+        lines += [f"    {p.get('name', ''):<14} {p.get('title', '')}"
+                  + (f"  = {defaults[p.get('name')]}" if p.get("name") in defaults
+                     else "") for p in cat.get("parameters", [])]
+        if cls:
+            lines.append(f"→ run_http GET /sap/bc/http/sap/zsrv_adt_plugin_exec_"
+                         f"jobclass?classname={cls} returns the JSON to fill")
+        return "\n".join(lines)
 
     # --- Context compression (v2 Phase 6) ---
 
@@ -3507,7 +4581,8 @@ class ADTClient:
                                         system.password or "")}
 
     def _lock(self, system: System, root_url: str, token: str,
-              wk: dict) -> tuple[str, str | None]:
+              wk: dict) -> tuple[str, str | None, str]:
+        """(lock handle, error, transport the object is recorded in)."""
         url = f"{root_url}?_action=LOCK&accessMode=MODIFY"
         headers = {"X-sap-adt-sessiontype": "stateful", "X-CSRF-Token": token,
                    "Accept": "application/vnd.sap.as+xml;charset=UTF-8;"
@@ -3515,19 +4590,19 @@ class ADTClient:
         try:
             resp = self._client.post(url, headers=headers, **wk)
         except httpx.HTTPError as e:
-            return "", f"Error: lock request failed: {e}"
+            return "", f"Error: lock request failed: {e}", ""
         if self._csrf_rejected(resp):
             headers["X-CSRF-Token"] = self._csrf_token(system, force=True)
             try:
                 resp = self._client.post(url, headers=headers, **wk)
             except httpx.HTTPError as e:
-                return "", f"Error: lock retry failed: {e}"
+                return "", f"Error: lock retry failed: {e}", ""
         if resp.status_code != 200:
             exc_type, msg = parse_adt_exception(resp.content)
             # ExceptionResourceNoAccess / ...AlreadyLocked on LOCK means the
             # object is enqueue-locked in ANOTHER session — typically open in an
             # Eclipse ADT editor, or a stale lock left by an earlier crashed
-            # write (same user, different session). refresh_cookies_for CANNOT
+            # write (same user, different session). A re-login CANNOT
             # release it: a new cookie session does not own the foreign enqueue.
             if exc_type in ("ExceptionResourceNoAccess",
                             "ExceptionResourceAlreadyLocked"):
@@ -3538,22 +4613,22 @@ class ADTClient:
                     f"another session. Most likely it is open in an Eclipse "
                     f"ADT editor, or a stale lock from an earlier write is "
                     f"still held. This is NOT a cookie/session-expiry problem, "
-                    f"so refresh_cookies_for will not help — close the object "
+                    f"so logging in again will not help — close the object "
                     f"in Eclipse (or wait for the stale lock to time out) and "
-                    f"retry.{detail}")
+                    f"retry.{detail}"), ""
             detail = msg or resp.text[:300]
-            return "", f"Error: lock failed (HTTP {resp.status_code}): {detail}"
+            return "", f"Error: lock failed (HTTP {resp.status_code}): {detail}", ""
         if is_login_page(resp):
             return "", (f"Error: session expired for system {system.name!r} "
                         f"(got SAML login page on lock) — refresh cookies and "
-                        f"retry")
-        handle, _mod = parse_lock_result(resp.content)
+                        f"retry"), ""
+        handle, _mod, corr = parse_lock_result(resp.content)
         # Note: MODIFICATION_SUPPORT="NoModification" is informational on cloud
         # (local / no version mgmt) and does NOT block writes — a PUT with the
         # handle still succeeds. Only a missing handle is a real failure.
         if not handle:
-            return "", f"Error: no lock handle returned: {self._err_text(resp)}"
-        return handle, None
+            return "", f"Error: no lock handle returned: {self._err_text(resp)}", ""
+        return handle, None, corr
 
     def _put_source(self, system: System, source_url: str, source: str,
                     handle: str, transport: str | None, token: str,
@@ -3665,6 +4740,10 @@ class ADTClient:
                 f'xmlns:adtcore="http://www.sap.com/adt/core">'
                 f'{"".join(parts)}'
                 f'</adtcore:objectReferences>').encode("utf-8")
+        if self._csrf_key(system) not in self._no_activation_runs:
+            resp = self._activation_run(system, body, refs)
+            if resp is not None:
+                return resp
         url = (f"{base_url(system.url)}/sap/bc/adt/activation"
                f"?method=activate&preauditRequested=true")
         try:
@@ -3684,6 +4763,75 @@ class ADTClient:
     ACTIVATION_TIMEOUT = 120.0
     ACTIVATION_POLLS = 6
     ACTIVATION_POLL_SECONDS = 10.0
+    RUN_POLL_SECONDS = 1.0
+    RUN_ACCEPT = "application/xml, application/vnd.sap.adt.backgroundrun.v1+xml"
+
+    def _activation_run(self, system: System, body: bytes,
+                        refs: list[tuple[str, str, str | None]]):
+        """Activate as a background run, the way Eclipse does: start it, long
+        poll it, read its result. No request is held for minutes, and the real
+        messages come back even when activation is slow.
+
+        Returns the result response, an error string, or None when the run
+        could not be started (no runs endpoint, odd answer): the caller then
+        activates in one request.
+        """
+        base = base_url(system.url)
+        try:
+            resp = self._post(system, f"{base}/sap/bc/adt/activation/runs"
+                              f"?method=activate&preauditRequested=true",
+                              "application/xml", body, "application/xml")
+        except httpx.HTTPError:
+            return None
+        if resp.status_code in (404, 405):
+            self._no_activation_runs.add(self._csrf_key(system))
+            return None
+        if resp.status_code not in (200, 201, 202) or is_login_page(resp):
+            return None
+        m = re.search(r"/activation/runs/([^/?#\"'\s]+)",
+                      resp.headers.get("location", "")
+                      + resp.headers.get("content-location", "") + resp.text)
+        if not m:
+            return None
+        run_id = m.group(1)
+        run_url = (f"{base}/sap/bc/adt/activation/runs/{run_id}"
+                   f"?withLongPolling=true")
+        deadline = time.monotonic() + self.ACTIVATION_TIMEOUT + (
+            self.ACTIVATION_POLLS * self.ACTIVATION_POLL_SECONDS)
+        result_path = f"/sap/bc/adt/activation/results/{run_id}"
+        while True:
+            try:
+                r = self._get(system, run_url, self.RUN_ACCEPT)
+            except httpx.TimeoutException:
+                r = None          # long poll outlived the client timeout
+            except httpx.HTTPError:
+                break
+            if r is not None:
+                if r.status_code != 200 or is_login_page(r):
+                    break
+                status = run_status(r.content)
+                link = re.search(r"/sap/bc/adt/activation/results/[^\"'\s<]+",
+                                 r.text)
+                if link:
+                    result_path = link.group(0)
+                # The result link may be there before the run ends; trust it
+                # alone only when the run has no status attribute at all.
+                if (status in ("finished", "error", "failed", "aborted")
+                        or (not status and link)):
+                    try:
+                        res = self._get(system, f"{base}{result_path}",
+                                        "application/xml")
+                    except httpx.HTTPError:
+                        break
+                    if res.status_code == 200 and not is_login_page(res):
+                        return res
+                    break
+            if time.monotonic() > deadline:
+                break
+            time.sleep(self.RUN_POLL_SECONDS)
+        # The run started but its result is out of reach: judge by the
+        # inactive list, as after a timed-out activate.
+        return self._after_activation_timeout(system, refs)
 
     def _still_inactive(self, system: System,
                         refs: list[tuple[str, str, str | None]]
@@ -3831,9 +4979,13 @@ class ADTClient:
         wk = self._write_kwargs(system)
         self._stateful_begin(system)
         try:
-            handle, err = self._lock(system, root_url, token, wk)
+            handle, err, corr = self._lock(system, root_url, token, wk)
             if err:
                 return err
+            # No transport given: write into the one the object is already
+            # recorded in. Without any, a change-recording package makes SAP
+            # open a new request and dump.
+            transport = transport or corr or None
             put_err = None
             if create_include:
                 put_err = self._create_include(system, root_url,
@@ -3847,8 +4999,9 @@ class ADTClient:
             self._stateful_end(system)
         if put_err and not unlocked:
             return (put_err + f" — the object may remain locked on system "
-                    f"{system.name!r}; run refresh_cookies_for and retry "
-                    f"(a fresh session releases the stale lock)")
+                    f"{system.name!r}; log in again from the web admin and "
+                    f"retry (a fresh session releases the stale lock), or wait "
+                    f"for the lock to time out")
         return put_err
 
     def update_source(self, system: System, object_type: str, name: str,
@@ -3935,6 +5088,26 @@ class ADTClient:
         path, root, ns, adt_type, content_type, source_capable = CREATE_TYPES[ot]
         if ot == "SRVB" and not service_definition:
             return "Error: SRVB requires service_definition"
+        if not transport:
+            # Creating into a change-recording package without a request makes
+            # SAP open one and dump, leaving an inactive object behind.
+            tc = self.transport_check(system, package, f"{path}/{name.lower()}")
+            # A failed check only loses the hint; the create reports SAP's error.
+            if isinstance(tc, dict) and tc.get("result") == "S":
+                if tc["locked_in"]:
+                    transport = tc["locked_in"]
+                elif tc["recording"] == "X":
+                    reqs = "; ".join(f"{r['number']} {r['description']}".strip()
+                                     for r in tc["requests"][:5])
+                    if len(tc["requests"]) > 5:
+                        reqs += f" (+{len(tc['requests']) - 5} more)"
+                    return (f"Error: package {package.upper()} records changes, "
+                            f"so creating {ot} {name.upper()} needs transport=. "
+                            + (f"Open requests for it: {reqs}. Pass one as "
+                               f"transport." if reqs else
+                               "No open request accepts it: create one with "
+                               "create_transport and pass it as transport.")
+                            + " Nothing was created.")
         # Pass the raw login as responsible; build_creation_body drops it when
         # it isn't a valid XUBNAME (e.g. an IAS email) and lets the server fill
         # it from the session user.

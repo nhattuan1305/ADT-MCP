@@ -9,7 +9,8 @@ import threading
 import time
 
 from . import debugger as dbg
-from .debug_pool import CONTROL, DEBUG, EXEC, DebugError, DebugSessionPool, key
+from .debug_pool import (CONTROL, DEBUG, EXEC, EXPIRED, DebugError,
+                         DebugSessionPool, key)
 from .registry import System
 
 # Length of one long-poll round. stop() only takes effect once the round in
@@ -59,11 +60,15 @@ class _State:
         # the wrong moment takes the result and run_class reports "still
         # running" for a run that finished long ago.
         self.run_waiting = False
-        # Ids of the breakpoints this server created. They have to be
+        # The breakpoints this server created, {"id", "spec"}. They have to be
         # remembered: there is no list-breakpoints call over REST, so this is
-        # the only way to clean up. A forgotten external breakpoint pops the
-        # debugger open on a real session later.
-        self.breakpoints: list[str] = []
+        # the only way to clean up — a forgotten external breakpoint pops the
+        # debugger open on a real session later — and SAP replaces the whole
+        # set on every POST, so a new one must send the others again.
+        self.breakpoints: list[dict] = []
+        # The user they are keyed on. Deleting needs this one, not whatever
+        # debug_user says by then.
+        self.bp_user = ""
 
 
 class DebugManager:
@@ -90,8 +95,11 @@ class DebugManager:
         return st.thread is not None and st.thread.is_alive()
 
     def user(self, system: System) -> str:
-        """The ABAP user this system debugs as (from the tenant, not config)."""
-        return self._pool.identity(system)["userName"]
+        """The ABAP user whose requests are caught: System.debug_user if set
+        (e.g. the CC… user behind a communication user), else the logged-on
+        ABAP user from the tenant — never System.username, the IAS e-mail."""
+        return ((system.debug_user or "").strip().upper()
+                or self._pool.identity(system)["userName"])
 
     # --- listener ---
 
@@ -121,6 +129,11 @@ class DebugManager:
         try:
             user = self.user(system)
             session = self._pool.session(system, DEBUG)
+            # An open channel may hold a cookie that expired since; the
+            # listener thread would only fail later, out of reach.
+            if system.auth == "cookie" and session.system_info() is None:
+                self._pool.invalidate(system.name, DEBUG)
+                session = self._pool.session(system, DEBUG)
         except DebugError as e:
             st.starting = False
             return str(e)
@@ -232,7 +245,14 @@ class DebugManager:
         Stateful calls only. Everything else goes through another channel.
         """
         with self._pool.lock(system, DEBUG):
-            return fn(self._pool.session(system, DEBUG))
+            try:
+                return fn(self._pool.session(system, DEBUG))
+            except DebugError as e:
+                # The debuggee went with the expired session; drop the
+                # channel so the next debug_listen logs in again.
+                if EXPIRED in e.message:
+                    self._pool.invalidate(system.name, DEBUG)
+                raise
 
     def run_control(self, system: System, fn):
         """Run fn(session) on the control channel (set/delete breakpoints).
@@ -243,7 +263,7 @@ class DebugManager:
         and deleting a breakpoint is exactly what you want to do right then.
         """
         with self._pool.lock(system, CONTROL):
-            return fn(self._pool.session(system, CONTROL))
+            return self._pool.run(system, CONTROL, fn)
 
     # --- execution ---
 
@@ -315,7 +335,7 @@ class DebugManager:
     def _run_body(self, system: System, st: _State, fn) -> None:
         try:
             with self._pool.lock(system, EXEC):
-                text = fn(self._pool.session(system, EXEC))
+                text = self._pool.run(system, EXEC, fn)
         except Exception as e:  # noqa: BLE001
             text = f"Error: run failed on {system.name!r}: {type(e).__name__}: {e}"
         with st.run_lock:
@@ -353,29 +373,72 @@ class DebugManager:
 
     # --- breakpoints we created ---
 
-    def remember_breakpoints(self, system: System, ids: list[str]) -> None:
-        """Remember ids so shutdown can delete them.
+    def set_breakpoint(self, system: System, session, spec: dict,
+                       user: str) -> list[dict | None]:
+        """Arm spec beside the breakpoints already set.
 
-        Under the lock: two concurrent set_breakpoint calls with a non-atomic
-        check-then-append would duplicate or drop entries, and a dropped id
-        means an external breakpoint left behind.
+        SAP replaces the whole set on each POST, so the earlier ones are sent
+        again; sending only the new one left just the last breakpoint armed.
+        Call it through run_control: the control lock makes read-send-store
+        atomic. Returns SAP's row per breakpoint, the new one last, None where
+        SAP returned none.
         """
         st = self._state(system)
+        if st.breakpoints and st.bp_user != user:
+            raise ValueError(
+                f"breakpoints are armed for user {st.bp_user}, not {user} — "
+                f"call debug_clear_breakpoints first")
+        specs = [b["spec"] for b in st.breakpoints] + [spec]
+        rows = dbg.set_breakpoints(session, specs, user)
+        by_client = {r["client_id"]: r for r in rows}
+        paired = [by_client.get(str(i)) for i in range(len(specs))]
+        if not any(paired):
+            # shortcut: no clientId echoed, so rows pair by position; switch
+            # to matching the uri if a tenant ever reorders them.
+            paired = (rows + [None] * len(specs))[:len(specs)]
         with st.run_lock:
-            for ident in ids:
-                if ident and ident not in st.breakpoints:
-                    st.breakpoints.append(ident)
+            st.breakpoints = [{"id": r["id"], "spec": sp}
+                              for r, sp in zip(paired, specs) if r and r["id"]]
+            st.bp_user = user
+        return paired
 
     def forget_breakpoint(self, system: System, ident: str) -> None:
         st = self._state(system)
         with st.run_lock:
-            if ident in st.breakpoints:
-                st.breakpoints.remove(ident)
+            st.breakpoints = [b for b in st.breakpoints if b["id"] != ident]
+            if not st.breakpoints:
+                st.bp_user = ""
 
     def breakpoint_ids(self, system: System) -> list[str]:
         st = self._state(system)
         with st.run_lock:
-            return list(st.breakpoints)
+            return [b["id"] for b in st.breakpoints]
+
+    def breakpoint_user(self, system: System) -> str:
+        """The user our breakpoints are keyed on; "" when none are armed."""
+        return self._state(system).bp_user
+
+    def clear_breakpoints(self, system: System, session) -> int:
+        """Delete every breakpoint we armed, as the user they are keyed on.
+        Returns how many were known. Call it through run_control."""
+        st = self._state(system)
+        return self._drop_all(st, session, st.bp_user or self.user(system))
+
+    def _drop_all(self, st: _State, session, user: str) -> int:
+        ids = [b["id"] for b in st.breakpoints]
+        for ident in ids:
+            try:
+                dbg.delete_breakpoint(session, ident, user)
+            except DebugError:
+                pass
+        with st.run_lock:
+            st.breakpoints = []
+            st.bp_user = ""
+        # Safety net on top of the per-id deletes: it also catches breakpoints
+        # left by an earlier run of this server, whose ids nobody recorded.
+        # Unverified, hence not a replacement.
+        dbg.clear_breakpoints(session, user)
+        return len(ids)
 
     # --- teardown ---
 
@@ -431,24 +494,12 @@ class DebugManager:
                 except Exception:  # noqa: BLE001
                     control = None
             if control is not None and st.breakpoints:
-                # The ABAP user, never System.username — a breakpoint is keyed
-                # on it, so deleting with the IAS e-mail would delete nothing
-                # and leave the trap armed.
-                try:
-                    user = self._pool.identity(st.system)["userName"]
-                except Exception:  # noqa: BLE001
-                    user = ""
+                # As the ABAP user they were set with — never System.username,
+                # the IAS e-mail, nor a debug_user edited since: a breakpoint
+                # is keyed on that user, and any other deletes nothing.
                 with self._pool.lock_by_name(key(name, CONTROL)):
-                    for ident in list(st.breakpoints):
-                        try:
-                            dbg.delete_breakpoint(control, ident, user)
-                        except Exception:  # noqa: BLE001
-                            pass
-                    # Safety net on top of the per-id deletes: it also catches
-                    # breakpoints left by an earlier run of this server, whose
-                    # ids nobody recorded. Unverified, hence not a replacement.
                     try:
-                        dbg.clear_breakpoints(control, user)
+                        self._drop_all(st, control, st.bp_user)
                     except Exception:  # noqa: BLE001
                         pass
             session = self._pool.get_existing(name, DEBUG)
@@ -470,5 +521,6 @@ class DebugManager:
             st.run_text = None
             st.error = ""
             st.timed_out = False
-            st.breakpoints.clear()
+            st.breakpoints = []
+            st.bp_user = ""
         self._pool.close_all()

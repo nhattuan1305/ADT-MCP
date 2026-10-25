@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 from xml.sax.saxutils import quoteattr
 
 from .adt_client import CLASS_INCLUDES, object_root_path
-from .debug_pool import DISCOVERY, DebugError, DebugSession
+from .debug_pool import DISCOVERY, EXPIRED, DebugError, DebugSession
 
 ADT = "/sap/bc/adt"
 BASE = f"{ADT}/debugger"
@@ -26,6 +26,7 @@ BREAKPOINTS = f"{BASE}/breakpoints"
 LISTENERS = f"{BASE}/listeners"
 STACK = f"{BASE}/stack"
 ACTIONS = f"{BASE}/actions"
+WATCHPOINTS = f"{BASE}/watchpoints"
 CLASSRUN = f"{ADT}/oo/classrun"
 
 # Identifies this server to SAP. Must differ from Eclipse's so our breakpoints
@@ -158,14 +159,16 @@ def breakpoint_uri(object_type: str, name: str, line: int,
 
 # --- breakpoints ------------------------------------------------------------
 
-def _breakpoint_element(bp: dict) -> str:
+def _breakpoint_element(bp: dict, client_id: int = 0) -> str:
+    """One <breakpoint>. SAP echoes clientId on its row: that, not the order of
+    the rows, is how a returned id is matched to the breakpoint sent."""
     kind = (bp.get("kind") or "line").strip().lower()
+    head = f'<breakpoint clientId="{client_id}" kind="{kind}" enabled="true"'
     if kind == "line":
         target = (bp.get("uri") or "").strip()
         if not target:
             raise ValueError("breakpoint kind='line' needs 'uri'")
-        out = (f'<breakpoint kind="line" enabled="true" '
-               f'adtcore:uri={quoteattr(target)}')
+        out = f"{head} adtcore:uri={quoteattr(target)}"
         condition = (bp.get("condition") or "").strip()
         if condition:
             out += f" condition={quoteattr(condition)}"
@@ -174,19 +177,29 @@ def _breakpoint_element(bp: dict) -> str:
         cls = (bp.get("exception") or "").strip()
         if not cls:
             raise ValueError("breakpoint kind='exception' needs 'exception'")
-        return (f'<breakpoint kind="exception" enabled="true" '
-                f'exceptionClass={quoteattr(cls.upper())}/>')
+        return f"{head} exceptionClass={quoteattr(cls.upper())}/>"
     if kind == "statement":
         stmt = (bp.get("statement") or "").strip()
         if not stmt:
             raise ValueError("breakpoint kind='statement' needs 'statement'")
-        return (f'<breakpoint kind="statement" enabled="true" '
-                f'statement={quoteattr(stmt.upper())}/>')
-    raise ValueError(f"unsupported kind {kind!r} (line/exception/statement)")
+        return f"{head} statement={quoteattr(stmt.upper())}/>"
+    if kind == "message":
+        msg_id = (bp.get("msg_id") or "").strip()
+        msg_ty = (bp.get("msg_type") or "").strip()
+        if not msg_id or not msg_ty:
+            raise ValueError("breakpoint kind='message' needs 'msg_id' and "
+                             "'msg_type'")
+        msg_no = (bp.get("msg_no") or "").strip()
+        return (f"{head} msgId={quoteattr(msg_id.upper())} "
+                f"msgNo={quoteattr(msg_no)} "
+                f"msgTy={quoteattr(msg_ty.upper())}/>")
+    raise ValueError(f"unsupported kind {kind!r} "
+                     f"(line/exception/statement/message)")
 
 
 def build_breakpoints_body(breakpoints: list[dict], user: str) -> str:
-    inner = "".join(_breakpoint_element(bp) for bp in breakpoints)
+    inner = "".join(_breakpoint_element(bp, i)
+                    for i, bp in enumerate(breakpoints))
     return ('<?xml version="1.0" encoding="UTF-8"?>'
             '<dbg:breakpoints xmlns:dbg="http://www.sap.com/adt/debugger" '
             'xmlns:adtcore="http://www.sap.com/adt/core" '
@@ -202,6 +215,7 @@ def parse_breakpoints(data: bytes) -> list[dict]:
         a = _attrs(el)
         out.append({"id": a.get("id", ""), "uri": a.get("uri", ""),
                     "kind": a.get("kind", ""),
+                    "client_id": a.get("clientId", ""),
                     "error": a.get("errorMessage", "")})
     return out
 
@@ -395,6 +409,50 @@ def get_variables(session: DebugSession, names: list[str]) -> list[dict]:
                         content_type=VARIABLES_CT, accept=VARIABLES_CT,
                         action="read variables")
     return _parse_variables(resp.content)
+
+
+def parse_watchpoints(data: bytes) -> list[dict]:
+    out = []
+    for el in _iter_named(data, "watchpoint"):
+        a = _attrs(el)
+        f = {_localname(c.tag): (c.text or "").strip() for c in el}
+        out.append({"id": a.get("id", ""), "variable": a.get("variableName", ""),
+                    "kind": a.get("kind", ""), "procedure": a.get("procedure", ""),
+                    "condition": f.get("condition", ""),
+                    "old": f.get("oldValue", ""), "current": f.get("currentValue", "")})
+    return out
+
+
+def set_watchpoint(session: DebugSession, variable: str,
+                   condition: str = "") -> list[dict]:
+    """Stop when `variable` changes (and `condition` holds); then stepContinue.
+    Measured on VNEXT: each stepContinue stops on the line after the change.
+    A watchpoint lives as long as the debug session."""
+    name = (variable or "").strip().upper()
+    if not name:
+        raise ValueError("need a variable name, e.g. 'LV_TOTAL'")
+    resp = session.post(WATCHPOINTS, stateful=True, accept="*/*",
+                        params={"variableName": name,
+                                "condition": (condition or "").strip()},
+                        action=f"set watchpoint on {name}")
+    return parse_watchpoints(resp.content)
+
+
+def get_watchpoints(session: DebugSession) -> list[dict]:
+    resp = session.get(WATCHPOINTS, stateful=True, action="list watchpoints")
+    return parse_watchpoints(resp.content)
+
+
+def format_watchpoints(rows: list[dict]) -> str:
+    if not rows:
+        return "(no watchpoints)"
+    lines = []
+    for r in rows:
+        cond = f" if {r['condition']}" if r["condition"] else ""
+        lines.append(f"watchpoint {r['id']}: {r['variable']} ({r['kind']}, "
+                     f"{r['procedure']}){cond}  old={r['old'] or '-'} "
+                     f"current={r['current'] or '-'}")
+    return "\n".join(lines)
 
 
 # There is deliberately no "list the variables in scope" call here.
@@ -591,10 +649,8 @@ def run_http(session: DebugSession, method: str, path: str, body: str = "",
     # service answers text/html.
     if 300 <= resp.status_code < 400 or b"SAMLRequest" in resp.content or \
             b"saml2/idp" in resp.content.lower():
-        raise DebugError(resp.status_code,
-                         "session expired (redirected to the IdP login) — "
-                         "run refresh_cookies_for and start over",
-                         session.system.name, action)
+        raise DebugError(resp.status_code, EXPIRED, session.system.name,
+                         action)
     ctype = resp.headers.get("content-type", "").split(";")[0].strip()
     head = f"HTTP {resp.status_code} {ctype}".rstrip()
     if not resp.content:
@@ -614,7 +670,8 @@ def format_breakpoints(rows: list[dict]) -> str:
     if not rows:
         return "(no breakpoint returned)"
     return "\n".join(
-        f"OK: breakpoint set at {r['uri']}\n     id: {r['id']}" for r in rows)
+        f"OK: breakpoint set at {r['uri'] or r['kind']}\n     id: {r['id']}"
+        for r in rows)
 
 
 def format_stack(rows: list[dict]) -> str:

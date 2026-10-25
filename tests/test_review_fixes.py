@@ -208,3 +208,81 @@ def test_compare_source_uses_the_same_include_on_both_sides():
         include="testclasses")
     assert "-old line" in out and "+new line" in out
     assert "MAIN SOURCE" not in out
+
+
+def test_list_transports_queries_with_the_users_search_configuration():
+    # VNEXT: without configUri the tree is empty although requests are open.
+    cfg_id = "FA163ED147011FD08BDA7925241F4F18"
+    configs = (
+        '<configurations:configurations xmlns:configurations="http://www.sap.com/adt/configurations">'
+        '<configuration:configuration xmlns:configuration="http://www.sap.com/adt/configuration">'
+        '<atom:link xmlns:atom="http://www.w3.org/2005/Atom" href="/sap/bc/adt/cts/'
+        'transportrequests/searchconfiguration/configurations?sap-client=080&amp;'
+        f'sap-language=JA/{cfg_id}"/></configuration:configuration>'
+        '</configurations:configurations>')
+    tree = (
+        '<tm:root xmlns:tm="http://www.sap.com/cts/adt/tm"><tm:workbench><tm:target>'
+        '<tm:modifiable><tm:request tm:number="PKOK900294" tm:owner="CB1" '
+        'tm:desc="open" tm:type="K" tm:status="D"><tm:task tm:number="PKOK900295" '
+        'tm:status="D"/></tm:request></tm:modifiable><tm:released>'
+        '<tm:request tm:number="PKOK900001" tm:owner="CB1" tm:desc="old" '
+        'tm:type="K" tm:status="R"/></tm:released></tm:target></tm:workbench></tm:root>')
+
+    def handler(request):
+        url = str(request.url)
+        if "searchconfiguration" in request.url.path:
+            return httpx.Response(200, text=configs)
+        if cfg_id in url:
+            return httpx.Response(200, text=tree)
+        return httpx.Response(200, text='<tm:root xmlns:tm="http://www.sap.com/cts/adt/tm"/>')
+    out = _client(handler).list_transports(_system())
+    assert "PKOK900294" in out
+    assert "PKOK900295" not in out and "PKOK900001" not in out
+
+
+def test_compare_source_line_ending_only_difference_is_identical():
+    # Seen on VNEXT: the DDLS version had a final newline the current one lacks.
+    def handler(request):
+        if "/versions/" in request.url.path:
+            return httpx.Response(200, text="a\r\nb\n")
+        return httpx.Response(200, text="a\nb")
+    out = _client(handler).compare_source(
+        _system(), "DDLS", "ZI_A", "/sap/bc/adt/ddic/ddl/sources/zi_a/versions/1")
+    assert out == "Sources are identical"
+
+
+# --- stale server: code on disk newer than the running process ---------------
+
+def _tool_text(mcp, name):
+    import anyio
+    out = anyio.run(lambda: mcp.call_tool(name, {}))
+    blocks = out[0] if isinstance(out, tuple) else out
+    return blocks[0].text
+
+
+def test_stale_note_names_files_changed_after_start(tmp_path):
+    from adt_mcp.server import stale_note
+    src = tmp_path / "debugger.py"
+    src.write_text("x", encoding="utf-8")
+    mtime = src.stat().st_mtime
+    assert stale_note(mtime + 10, str(tmp_path)) == ""
+    note = stale_note(mtime - 10, str(tmp_path))
+    assert "debugger.py" in note and "restart" in note
+
+
+def test_list_systems_and_check_connection_warn_about_stale_code(
+        tmp_path, monkeypatch):
+    import os
+    import time
+    from adt_mcp import server
+    from adt_mcp.registry import SystemRegistry
+    src = tmp_path / "debugger.py"
+    src.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(server, "_SRC", str(tmp_path))
+    mcp = server.build_server(SystemRegistry(str(tmp_path / "s.json")),
+                              _client(lambda r: httpx.Response(200)))
+    assert "restart" not in _tool_text(mcp, "list_systems")
+    later = time.time() + 60
+    os.utime(src, (later, later))
+    assert "debugger.py" in _tool_text(mcp, "list_systems")
+    assert "debugger.py" in _tool_text(mcp, "check_connection")

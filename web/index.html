@@ -3,226 +3,1268 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ADT MCP — Admin</title>
+<title>ADT MCP · Web admin</title>
 <style>
-  :root{
-    --bg:#0f1320; --panel:#171c2e; --panel2:#1e2540; --line:#2a3252;
-    --txt:#e7ebf5; --muted:#9aa6c4; --pri:#5b8cff; --pri2:#3f6fe0;
-    --ok:#34d399; --err:#f87171; --warn:#fbbf24; --radius:14px;
+:root {
+  color-scheme: dark;
+  --bg: #0e1014;
+  --surface: #161920;
+  --surface-2: #1d212a;
+  --surface-3: #252a35;
+  --border: #2a303c;
+  --border-strong: #3a4250;
+  --text: #e7e9ee;
+  --muted: #98a1b0;
+  --faint: #6b7483;
+  --accent: #5b8cff;
+  --accent-strong: #7ba2ff;
+  --accent-text: #0b1020;
+  --accent-soft: rgba(91,140,255,.14);
+  --ok: #3ccf8e;
+  --ok-soft: rgba(60,207,142,.13);
+  --err: #ff6b6b;
+  --err-soft: rgba(255,107,107,.13);
+  --warn: #f5b13d;
+  --warn-soft: rgba(245,177,61,.12);
+  --debug: #c58bff;
+  --debug-soft: rgba(197,139,255,.13);
+  --shadow: 0 12px 40px rgba(0,0,0,.45);
+  --radius: 10px;
+  --radius-lg: 14px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #f4f5f7;
+    --surface: #ffffff;
+    --surface-2: #f7f8fa;
+    --surface-3: #eceef2;
+    --border: #e0e3e9;
+    --border-strong: #c9ced8;
+    --text: #161a22;
+    --muted: #5b6474;
+    --faint: #8a93a3;
+    --accent: #2f6bf0;
+    --accent-strong: #1f57d6;
+    --accent-text: #ffffff;
+    --accent-soft: rgba(47,107,240,.10);
+    --ok: #12945c;
+    --ok-soft: rgba(18,148,92,.10);
+    --err: #d33a3a;
+    --err-soft: rgba(211,58,58,.09);
+    --warn: #b9740a;
+    --warn-soft: rgba(230,150,20,.12);
+    --debug: #8a3fd6;
+    --debug-soft: rgba(138,63,214,.09);
+    --shadow: 0 12px 40px rgba(20,25,40,.16);
   }
-  *{box-sizing:border-box}
-  body{margin:0;font-family:'Segoe UI',system-ui,-apple-system,sans-serif;
-    background:linear-gradient(160deg,#0c1020,#131a30);color:var(--txt);
-    min-height:100vh}
-  header{padding:22px 28px;display:flex;align-items:center;gap:14px;
-    border-bottom:1px solid var(--line)}
-  header .logo{width:40px;height:40px;border-radius:11px;
-    background:linear-gradient(135deg,var(--pri),#9d6bff);
-    display:grid;place-items:center;font-weight:800;font-size:18px;color:#fff;
-    box-shadow:0 6px 18px rgba(91,140,255,.35)}
-  header h1{font-size:18px;margin:0;font-weight:700}
-  header p{margin:2px 0 0;font-size:12.5px;color:var(--muted)}
-  .wrap{max-width:920px;margin:0 auto;padding:26px 22px 60px}
-  .card{background:var(--panel);border:1px solid var(--line);
-    border-radius:var(--radius);padding:18px 20px;margin-bottom:22px;
-    box-shadow:0 10px 30px rgba(0,0,0,.25)}
-  .card h2{margin:0 0 14px;font-size:14px;letter-spacing:.3px;
-    text-transform:uppercase;color:var(--muted)}
-  .sys{display:flex;align-items:center;gap:14px;padding:13px 14px;
-    border:1px solid var(--line);border-radius:12px;background:var(--panel2);
-    margin-bottom:10px}
-  .sys:last-child{margin-bottom:0}
-  .sys .dot{width:10px;height:10px;border-radius:50%;background:var(--muted);
-    flex:none}
-  .sys.ok .dot{background:var(--ok);box-shadow:0 0 10px var(--ok)}
-  .sys.err .dot{background:var(--err);box-shadow:0 0 10px var(--err)}
-  .sys .meta{flex:1;min-width:0}
-  .sys .name{font-weight:700;font-size:15px}
-  .sys .sub{font-size:12.5px;color:var(--muted);
-    white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .tag{font-size:11px;padding:2px 8px;border-radius:999px;
-    background:#243056;color:var(--pri);border:1px solid #33407a;font-weight:600}
-  .btn{cursor:pointer;font-weight:600;font-size:13px;
-    padding:8px 13px;border-radius:9px;background:var(--panel2);color:var(--txt);
-    border:1px solid var(--line);transition:.15s}
-  .btn:hover{border-color:var(--pri)}
-  .btn.pri{background:linear-gradient(135deg,var(--pri),var(--pri2));
-    border:0;color:#fff;box-shadow:0 6px 16px rgba(63,111,224,.4)}
-  .btn.danger:hover{border-color:var(--err);color:var(--err)}
-  .btn:disabled{opacity:.5;cursor:not-allowed}
-  .row{display:flex;gap:8px;flex-wrap:wrap}
-  .empty{color:var(--muted);font-size:14px;text-align:center;padding:18px}
-  .tabs{display:flex;gap:6px;margin-bottom:16px;flex-wrap:wrap}
-  .tab{padding:8px 14px;border-radius:9px;cursor:pointer;font-size:13px;
-    font-weight:600;color:var(--muted);background:var(--panel2);
-    border:1px solid var(--line)}
-  .tab.active{color:#fff;background:linear-gradient(135deg,var(--pri),var(--pri2));
-    border:0}
-  .field{margin-bottom:13px}
-  .field label{display:block;font-size:12.5px;color:var(--muted);margin-bottom:5px}
-  .field input,.field select{width:100%;padding:10px 12px;border-radius:9px;
-    background:#0e1424;border:1px solid var(--line);color:var(--txt);font-size:14px}
-  .field input:focus,.field select:focus{outline:0;border-color:var(--pri)}
-  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:13px}
-  .hint{font-size:12px;color:var(--muted);margin:-4px 0 14px;line-height:1.5}
-  .hide{display:none}
-  #toast{position:fixed;right:20px;bottom:20px;display:flex;flex-direction:column;
-    gap:10px;z-index:50}
-  .toast{background:var(--panel2);border:1px solid var(--line);
-    border-left:4px solid var(--pri);padding:12px 16px;border-radius:10px;
-    font-size:13.5px;max-width:380px;box-shadow:0 10px 30px rgba(0,0,0,.4);
-    animation:slide .25s ease}
-  .toast.ok{border-left-color:var(--ok)} .toast.err{border-left-color:var(--err)}
-  @keyframes slide{from{transform:translateX(20px);opacity:0}}
-  .spin{width:15px;height:15px;border:2px solid rgba(255,255,255,.3);
-    border-top-color:#fff;border-radius:50%;display:inline-block;
-    animation:rot .7s linear infinite;vertical-align:-2px;margin-right:6px}
-  @keyframes rot{to{transform:rotate(360deg)}}
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  min-height: 100vh;
+}
+svg.i { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+button, input { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sr-only { position: absolute; width: 1px !important; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.mono { font-family: var(--mono); font-size: 12.5px; }
+
+/* ---------- buttons ---------- */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 32px; padding: 0 12px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+  cursor: pointer; white-space: nowrap; font-weight: 500; font-size: 13px;
+  transition: background .12s, border-color .12s, color .12s;
+}
+.btn:hover:not(:disabled) { background: var(--surface-3); border-color: var(--border-strong); }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn[aria-busy="true"] { opacity: 1; cursor: progress; color: var(--muted); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.btn.primary:hover:not(:disabled) { background: var(--accent-strong); border-color: var(--accent-strong); }
+.btn.danger { background: var(--err); border-color: var(--err); color: #fff; }
+.btn.danger:hover:not(:disabled) { filter: brightness(1.08); background: var(--err); }
+.btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+.btn.ghost:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
+.btn.ghost.del:hover:not(:disabled) { color: var(--err); background: var(--err-soft); }
+.btn.icon { width: 32px; padding: 0; }
+.btn.sm { height: 28px; padding: 0 10px; font-size: 12.5px; }
+.spinner {
+  width: 14px; height: 14px; flex: none; border-radius: 50%;
+  border: 2px solid currentColor; border-right-color: transparent;
+  animation: spin .7s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* ---------- header ---------- */
+.topbar {
+  position: sticky; top: 0; z-index: 5;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--border);
+}
+.topbar-inner, main { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+.topbar-inner { height: 60px; display: flex; align-items: center; gap: 14px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 650; letter-spacing: -.01em; }
+.brand-mark { width: 30px; height: 30px; border-radius: 8px; background: linear-gradient(135deg, var(--accent), var(--debug)); display: grid; place-items: center; color: #fff; }
+.brand-mark svg { width: 17px; height: 17px; }
+.brand small { font-weight: 450; color: var(--muted); font-size: 13px; }
+.host { display: inline-flex; align-items: center; gap: 7px; padding: 3px 10px; border: 1px solid var(--border); border-radius: 99px; color: var(--muted); }
+.spacer { flex: 1; }
+
+/* ---------- page head ---------- */
+.page-head { display: flex; align-items: flex-end; gap: 16px; padding: 28px 0 16px; flex-wrap: wrap; }
+.page-head h1 { margin: 0; font-size: 22px; letter-spacing: -.02em; }
+.summary { color: var(--muted); margin-top: 2px; display: flex; gap: 14px; flex-wrap: wrap; }
+.summary b { color: var(--text); font-weight: 600; }
+
+/* ---------- banner ---------- */
+.banner {
+  display: flex; align-items: center; gap: 12px; padding: 12px 14px; margin-bottom: 14px;
+  border: 1px solid color-mix(in srgb, var(--err) 45%, transparent); background: var(--err-soft);
+  border-radius: var(--radius); color: var(--text);
+}
+.banner .i { color: var(--err); width: 18px; height: 18px; }
+.banner p { margin: 0; flex: 1; }
+.banner p span { color: var(--muted); }
+
+/* ---------- system list ---------- */
+.list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.sys {
+  display: grid; grid-template-columns: auto minmax(0,1fr) auto; gap: 4px 14px; align-items: start;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
+  padding: 14px 14px 14px 16px; transition: border-color .15s;
+}
+.sys:hover { border-color: var(--border-strong); }
+.sys.confirming { border-color: color-mix(in srgb, var(--err) 55%, transparent); }
+.dot { width: 10px; height: 10px; border-radius: 50%; margin-top: 6px; background: var(--faint); box-shadow: 0 0 0 3px color-mix(in srgb, var(--faint) 22%, transparent); }
+.dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+.dot.err { background: var(--err); box-shadow: 0 0 0 3px var(--err-soft); }
+.dot.busy { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .35; } }
+.sys-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sys-name { font-weight: 650; font-size: 15px; letter-spacing: -.01em; }
+.sys-meta { color: var(--muted); margin-top: 2px; display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; min-width: 0; }
+.sys-meta .url { font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.sys-meta .sep { color: var(--faint); }
+.pw { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; }
+.pw .i { width: 13px; height: 13px; }
+.pw.saved { color: var(--ok); }
+.badge {
+  display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px;
+  border-radius: 6px; font-size: 11.5px; font-weight: 600; letter-spacing: .02em;
+  border: 1px solid var(--border); color: var(--muted); background: var(--surface-2); text-transform: lowercase;
+}
+.badge .i { width: 12px; height: 12px; }
+.badge.write { color: var(--warn); background: var(--warn-soft); border-color: transparent; }
+.badge.debug { color: var(--debug); background: var(--debug-soft); border-color: transparent; }
+.badge.api { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+.status-line { grid-column: 2 / -1; margin-top: 8px; display: flex; align-items: flex-start; gap: 8px; font-size: 13px; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); }
+.status-line .i, .status-line .spinner { margin-top: 2px; }
+.status-line.ok { color: var(--ok); background: var(--ok-soft); }
+.status-line.err { color: var(--text); background: var(--err-soft); }
+.status-line.err > .i { color: var(--err); }
+.status-line.busy { color: var(--text); background: var(--accent-soft); }
+.status-line.busy .spinner { color: var(--accent); }
+.status-line .msg { flex: 1; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.status-line .hint { display: block; color: var(--muted); margin-top: 2px; }
+.status-line .elapsed { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.actions { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+.confirm { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.confirm span { color: var(--text); font-size: 13px; }
+.confirm span b { color: var(--err); }
+@media (max-width: 760px) {
+  .sys { grid-template-columns: auto minmax(0,1fr); }
+  .actions, .confirm { grid-column: 2; justify-content: flex-start; margin-top: 8px; }
+  .status-line { grid-column: 2; }
+  .host { display: none; }
+}
+
+/* skeleton */
+.skel { height: 78px; border-radius: var(--radius-lg); background: linear-gradient(90deg, var(--surface) 25%, var(--surface-2) 50%, var(--surface) 75%); background-size: 200% 100%; animation: shimmer 1.3s infinite; border: 1px solid var(--border); }
+@keyframes shimmer { to { background-position: -200% 0; } }
+
+/* empty */
+.empty { text-align: center; padding: 56px 24px; border: 1px dashed var(--border-strong); border-radius: var(--radius-lg); background: var(--surface); }
+.empty-art { width: 56px; height: 56px; margin: 0 auto 14px; border-radius: 14px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); }
+.empty-art svg { width: 28px; height: 28px; }
+.empty h2 { margin: 0 0 6px; font-size: 17px; }
+.empty p { margin: 0 auto 18px; color: var(--muted); max-width: 440px; }
+
+/* ---------- dialogs ---------- */
+dialog { border: none; padding: 0; color: var(--text); background: var(--surface); box-shadow: var(--shadow); }
+dialog::backdrop { background: rgba(5,7,12,.55); backdrop-filter: blur(2px); }
+.modal { width: min(560px, calc(100vw - 32px)); border-radius: var(--radius-lg); border: 1px solid var(--border); max-height: calc(100vh - 48px); }
+.modal[open] { display: flex; flex-direction: column; animation: pop .16s ease-out; }
+@keyframes pop { from { opacity: 0; transform: translateY(6px) scale(.99); } }
+.drawer {
+  margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width: min(600px, 100vw);
+  border-left: 1px solid var(--border); border-radius: 0;
+}
+.drawer[open] { display: flex; flex-direction: column; animation: slide .2s ease-out; }
+@keyframes slide { from { transform: translateX(40px); opacity: 0; } }
+.dlg-head { display: flex; align-items: flex-start; gap: 12px; padding: 18px 20px 14px; border-bottom: 1px solid var(--border); }
+.dlg-head h2 { margin: 0; font-size: 17px; letter-spacing: -.01em; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dlg-head .sub { color: var(--muted); font-size: 12.5px; margin-top: 3px; overflow-wrap: anywhere; }
+.dlg-body { padding: 18px 20px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 16px; }
+.dlg-foot { display: flex; align-items: center; gap: 8px; justify-content: flex-end; padding: 14px 20px; border-top: 1px solid var(--border); background: var(--surface); flex-wrap: wrap; }
+.dlg-foot .grow { flex: 1; }
+
+/* ---------- form ---------- */
+fieldset { border: none; margin: 0; padding: 0; min-width: 0; }
+.group { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); padding: 14px; display: flex; flex-direction: column; gap: 12px; transition: border-color .15s, background .15s; }
+.group > legend, .group-title { font-weight: 650; font-size: 13px; display: flex; align-items: center; gap: 8px; padding: 0; float: left; width: 100%; }
+.group-title .i { color: var(--muted); }
+.group > legend + * { clear: both; }
+.group.risk-on.write { border-color: color-mix(in srgb, var(--warn) 55%, transparent); background: var(--warn-soft); }
+.group.risk-on.debug { border-color: color-mix(in srgb, var(--debug) 55%, transparent); background: var(--debug-soft); }
+.group .dim { transition: opacity .15s; }
+.group:not(.risk-on) .dim { opacity: .55; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.grid3 { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 12px; }
+@media (max-width: 520px) { .grid2, .grid3 { grid-template-columns: 1fr; } }
+.field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.field > label, .field .lbl { font-size: 12.5px; font-weight: 550; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+.field .req { color: var(--err); }
+.field .tag { font-weight: 600; font-size: 11px; padding: 0 6px; border-radius: 5px; background: var(--ok-soft); color: var(--ok); }
+.field .tag.none { background: var(--surface-3); color: var(--faint); }
+.input {
+  height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--text); width: 100%; min-width: 0;
+}
+.input::placeholder { color: var(--faint); }
+.input:hover { border-color: var(--border-strong); }
+.input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.input[aria-invalid="true"] { border-color: var(--err); box-shadow: 0 0 0 3px var(--err-soft); }
+.input:disabled { opacity: .6; }
+.help { font-size: 12px; color: var(--faint); }
+.help code, .note code { font-family: var(--mono); font-size: 11.5px; padding: 0 4px; border-radius: 4px; background: var(--surface-3); color: var(--muted); }
+.ferr { font-size: 12px; color: var(--err); }
+
+/* switch */
+.switch-row { display: flex; align-items: flex-start; gap: 12px; }
+.switch { position: relative; flex: none; width: 38px; height: 22px; margin-top: 1px; }
+.switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; z-index: 1; }
+.switch .track { position: absolute; inset: 0; border-radius: 99px; background: var(--surface-3); border: 1px solid var(--border-strong); transition: background .15s, border-color .15s; }
+.switch .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--muted); transition: transform .15s, background .15s; }
+.switch input:checked + .track { background: var(--accent); border-color: var(--accent); }
+.switch.write input:checked + .track { background: var(--warn); border-color: var(--warn); }
+.switch.debug input:checked + .track { background: var(--debug); border-color: var(--debug); }
+.switch input:checked + .track::after { transform: translateX(16px); background: #fff; }
+.switch input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch-text label { font-weight: 600; cursor: pointer; }
+.switch-text p { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; }
+.risk { display: none; align-items: flex-start; gap: 6px; margin-top: 6px; font-size: 12.5px; font-weight: 550; }
+.risk .i { width: 14px; height: 14px; margin-top: 2px; }
+.risk-on .risk { display: flex; }
+.write .risk { color: var(--warn); }
+.debug .risk { color: var(--debug); }
+
+/* chips */
+.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-height: 36px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); cursor: text; }
+.chips:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.chip { display: inline-flex; align-items: center; gap: 2px; height: 24px; padding: 0 2px 0 8px; border-radius: 6px; background: var(--surface-3); font-family: var(--mono); font-size: 12px; }
+.chip button { width: 20px; height: 20px; display: grid; place-items: center; border: none; background: none; color: var(--muted); border-radius: 4px; cursor: pointer; padding: 0; }
+.chip button:hover { color: var(--err); background: var(--err-soft); }
+.chip button .i { width: 12px; height: 12px; }
+.chips input { flex: 1; min-width: 120px; border: none; background: none; outline: none; height: 26px; font-family: var(--mono); font-size: 12.5px; }
+.chips input::placeholder { color: var(--faint); font-family: var(--sans); }
+
+/* tabs */
+.tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; }
+.tab { border: none; background: none; border-radius: 7px; padding: 8px 10px; cursor: pointer; color: var(--muted); text-align: left; display: flex; gap: 10px; align-items: flex-start; }
+.tab:hover { color: var(--text); }
+.tab[aria-selected="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.2), 0 0 0 1px var(--border); }
+.tab .i { margin-top: 2px; }
+.tab b { display: block; font-weight: 600; font-size: 13px; }
+.tab small { display: block; font-size: 12px; color: var(--faint); }
+.note { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 8px; background: var(--accent-soft); font-size: 12.5px; color: var(--text); }
+.note .i { color: var(--accent); margin-top: 1px; }
+.note.warn { background: var(--warn-soft); border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); }
+.note.warn .i { color: var(--warn); }
+.note p { margin: 0; }
+.check { display: flex; gap: 8px; align-items: center; margin-top: 8px; font-weight: 550; cursor: pointer; }
+.check input { width: 16px; height: 16px; accent-color: var(--warn); margin: 0; }
+
+/* progress panel (long waits) */
+.progress { display: flex; gap: 14px; align-items: flex-start; padding: 16px; border-radius: var(--radius); background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); }
+.progress .big-spin { width: 22px; height: 22px; border-width: 2.5px; color: var(--accent); margin-top: 2px; }
+.progress h3 { margin: 0 0 4px; font-size: 14px; }
+.progress p { margin: 0; color: var(--muted); font-size: 13px; }
+.bar { height: 4px; border-radius: 99px; background: var(--surface-3); margin-top: 12px; overflow: hidden; }
+.bar > i { display: block; height: 100%; background: var(--accent); border-radius: 99px; transition: width 1s linear; }
+.form-error { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 8px; background: var(--err-soft); border: 1px solid color-mix(in srgb, var(--err) 40%, transparent); font-size: 13px; }
+.form-error .i { color: var(--err); margin-top: 2px; }
+.form-error pre { margin: 0; flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; max-height: 160px; overflow: auto; user-select: text; }
+
+/* ---------- toasts ---------- */
+.toasts { position: fixed; right: 20px; bottom: 20px; z-index: 50; display: flex; flex-direction: column; gap: 10px; width: min(420px, calc(100vw - 40px)); pointer-events: none; }
+.toast {
+  pointer-events: auto; display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: start;
+  padding: 12px 10px 12px 14px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--border);
+  box-shadow: var(--shadow); position: relative; overflow: hidden; animation: pop .18s ease-out;
+}
+.toast.ok > .i { color: var(--ok); }
+.toast.err { border-color: color-mix(in srgb, var(--err) 45%, transparent); }
+.toast.err > .i { color: var(--err); }
+.toast > .i { margin-top: 2px; width: 18px; height: 18px; }
+.toast .t-msg { margin: 0; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; user-select: text; }
+.toast .t-actions { display: flex; gap: 2px; }
+.toast .t-actions .btn { height: 26px; }
+.toast .t-actions .btn.icon { width: 26px; }
+.toast .t-extra { grid-column: 2 / -1; display: flex; gap: 6px; }
+.toast .life { position: absolute; left: 0; bottom: 0; height: 2px; background: currentColor; opacity: .5; }
+.toast.ok .life { color: var(--ok); }
+.toast.err .life { color: var(--err); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
+}
 </style>
 </head>
 <body>
-<header>
-  <div class="logo">A</div>
-  <div>
-    <h1>ADT MCP — SAP Systems</h1>
-    <p>Multi-system MCP · fetch ABAP source via ADT · local admin (127.0.0.1)</p>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"><span data-icon="logo"></span></span>
+      <span>ADT MCP <small>Web admin</small></span>
+    </div>
+    <span class="host" id="host" title="Trạng thái server">
+      <span class="dot" id="hostDot" style="margin:0"></span><span class="mono" id="hostText"></span>
+    </span>
+    <span class="spacer"></span>
+    <button class="btn primary" id="addBtn" type="button"><span data-icon="plus"></span><span class="lbl">Thêm system</span></button>
   </div>
 </header>
 
-<div class="wrap">
-  <div class="card">
-    <h2>Configured systems</h2>
-    <div id="systems"></div>
+<main>
+  <div class="page-head">
+    <div>
+      <h1>Systems</h1>
+      <div class="summary" id="summary" aria-live="polite"></div>
+    </div>
+    <span class="spacer"></span>
+    <button class="btn ghost sm" id="reloadBtn" type="button"><span data-icon="refresh"></span>Tải lại danh sách</button>
   </div>
 
-  <div class="card">
-    <h2>Add system</h2>
-    <div class="tabs">
-      <div class="tab active" data-tab="browser">🔐 Browser login</div>
-      <div class="tab" data-tab="headless">⚡ User / Password</div>
-    </div>
+  <div class="banner" id="netBanner" role="alert" hidden>
+    <span data-icon="offline"></span>
+    <p><b>Không kết nối được server.</b> <span>Kiểm tra ADT MCP còn chạy tại <span class="mono" id="netHost"></span> rồi thử lại.</span></p>
+    <button class="btn sm" id="retryBtn" type="button">Thử lại</button>
+  </div>
 
-    <div class="grid2">
-      <div class="field"><label>Name (id)</label><input id="f-name" placeholder="my-cloud"></div>
-      <div class="field"><label>URL</label><input id="f-url" placeholder="https://myXXXXXX.s4hana.cloud.sap"></div>
-      <div class="field"><label>Client</label><input id="f-client" value="100"></div>
-      <div class="field"><label>Language</label><input id="f-language" value="EN"></div>
-    </div>
+  <ul class="list" id="list" aria-label="Danh sách system"></ul>
+  <div style="height:80px"></div>
+</main>
 
-    <div id="creds" class="hide">
-      <p class="hint" id="creds-note"></p>
-      <div class="grid2">
-        <div class="field"><label>Username</label><input id="f-user" placeholder="user@domain"></div>
-        <div class="field"><label>Password</label><input id="f-pass" type="password"></div>
+<!-- ============ Edit drawer ============ -->
+<dialog class="drawer" id="editDlg" aria-labelledby="editTitle">
+  <form id="editForm" novalidate style="display:contents">
+    <div class="dlg-head">
+      <div style="flex:1;min-width:0">
+        <h2 id="editTitle"><span id="eName"></span><span class="badge" id="eAuth"></span></h2>
+        <div class="sub">Cookie file: <span class="mono" id="eCookie"></span></div>
       </div>
+      <button class="btn ghost icon" type="button" data-close aria-label="Đóng"><span data-icon="x"></span></button>
     </div>
+    <div class="dlg-body">
+      <fieldset class="group">
+        <legend class="group-title"><span data-icon="plug"></span>Kết nối</legend>
+        <div class="field">
+          <label for="e-url">URL tenant <span class="req" aria-hidden="true">*</span></label>
+          <input class="input mono" id="e-url" type="url" required placeholder="https://my000000.s4hana.cloud.sap" autocomplete="off" spellcheck="false">
+          <span class="ferr" id="e-url-err" hidden></span>
+        </div>
+        <div class="grid2">
+          <div class="field">
+            <label for="e-client">Client</label>
+            <input class="input mono" id="e-client" placeholder="001" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="e-language">Language</label>
+            <input class="input mono" id="e-language" placeholder="EN" autocomplete="off" maxlength="2" style="text-transform:uppercase">
+          </div>
+        </div>
+        <div class="grid2">
+          <div class="field">
+            <label for="e-username">Username (IAS)</label>
+            <input class="input" id="e-username" autocomplete="off" placeholder="name@company.com" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="e-password">Password <span class="tag" id="e-pw-tag"></span></label>
+            <input class="input" id="e-password" type="password" autocomplete="new-password">
+          </div>
+        </div>
+        <div class="help">Username + password giúp <b>Refresh</b> tự đăng nhập ngầm. Để trống username = xoá.</div>
+      </fieldset>
 
-    <p class="hint" id="hint"></p>
-    <button class="btn pri" id="submit">Open login window</button>
-  </div>
-</div>
+      <fieldset class="group write" id="g-write">
+        <legend class="sr-only">Quyền ghi code</legend>
+        <div class="switch-row">
+          <span class="switch write"><input type="checkbox" role="switch" id="e-allow-write" aria-describedby="e-write-desc"><span class="track"></span></span>
+          <div class="switch-text">
+            <label for="e-allow-write">Cho phép agent ghi code</label>
+            <p id="e-write-desc">Sửa, tạo và activate object ABAP trên hệ này.</p>
+            <div class="risk"><span data-icon="warn"></span><span>Agent sẽ thay đổi code thật trên tenant SAP. Giới hạn package / object bên dưới.</span></div>
+          </div>
+        </div>
+        <div class="dim" style="display:flex;flex-direction:column;gap:12px">
+          <div class="field">
+            <label for="e-packages-in">Package được phép ghi</label>
+            <div class="chips" id="e-packages" data-placeholder="Z*, $TMP (mặc định)"></div>
+            <span class="help">Enter hoặc dấu phẩy để thêm. Để trống = <code>Z*</code>, <code>$TMP</code>.</span>
+          </div>
+          <div class="field">
+            <label for="e-objects-in">Object được phép ghi</label>
+            <div class="chips" id="e-objects" data-placeholder="Không giới hạn"></div>
+            <span class="help">Ví dụ <code>ZCL_FOO*</code>. Để trống = không giới hạn object.</span>
+          </div>
+        </div>
+      </fieldset>
 
-<div id="toast"></div>
+      <fieldset class="group debug" id="g-debug">
+        <legend class="sr-only">Quyền debug</legend>
+        <div class="switch-row">
+          <span class="switch debug"><input type="checkbox" role="switch" id="e-allow-debug" aria-describedby="e-debug-desc"><span class="track"></span></span>
+          <div class="switch-text">
+            <label for="e-allow-debug">Cho phép agent debug</label>
+            <p id="e-debug-desc">Đặt breakpoint và chạy code (<code class="mono">run_class</code>, <code class="mono">run_http</code>).</p>
+            <div class="risk"><span data-icon="warn"></span><span>Agent sẽ thực thi code thật trên tenant — có thể ghi dữ liệu.</span></div>
+          </div>
+        </div>
+        <div class="grid2 dim">
+          <div class="field">
+            <label for="e-debug-timeout">Timeout tại breakpoint (giây)</label>
+            <input class="input mono" id="e-debug-timeout" type="number" min="1" step="1" inputmode="numeric" placeholder="600">
+            <span class="ferr" id="e-debug-timeout-err" hidden></span>
+          </div>
+          <div class="field">
+            <label for="e-debug-listen">Chờ bắt debuggee (giây)</label>
+            <input class="input mono" id="e-debug-listen" type="number" min="1" step="1" inputmode="numeric" placeholder="120">
+            <span class="ferr" id="e-debug-listen-err" hidden></span>
+          </div>
+        </div>
+        <div class="field dim">
+          <label for="e-debug-user">Debug user</label>
+          <input class="input mono" id="e-debug-user" placeholder="Để trống = user ABAP của bạn" autocomplete="off" spellcheck="false" style="text-transform:uppercase">
+          <span class="help">User có request bị breakpoint bắt. Debug SOAP/OData của communication user: nhập user kỹ thuật <code>CC…</code> của nó.</span>
+        </div>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend class="group-title"><span data-icon="api"></span>API (basic auth) — SOAP / OData</legend>
+        <div class="field">
+          <label for="e-api-url">API URL</label>
+          <input class="input mono" id="e-api-url" type="url" placeholder="https://my000000-api.s4hana.cloud.sap" autocomplete="off" spellcheck="false">
+          <span class="ferr" id="e-api-url-err" hidden></span>
+        </div>
+        <div class="grid2">
+          <div class="field">
+            <label for="e-api-username">Communication user</label>
+            <input class="input" id="e-api-username" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="e-api-password">Password <span class="tag" id="e-apipw-tag"></span></label>
+            <input class="input" id="e-api-password" type="password" autocomplete="new-password">
+          </div>
+        </div>
+        <div class="help">API URL mặc định = URL tenant + <code>-api</code> (S/4HANA Cloud); chỉ sửa khi khác. Để trống user = xoá. Badge <b>api</b> hiện khi có communication user.</div>
+      </fieldset>
+
+      <div class="form-error" id="editErr" role="alert" hidden><span data-icon="alert"></span><pre></pre></div>
+    </div>
+    <div class="dlg-foot">
+      <span class="help grow">Esc để đóng · Ctrl+Enter để lưu</span>
+      <button class="btn" type="button" data-close>Huỷ</button>
+      <button class="btn primary" type="submit" id="saveBtn"><span data-icon="check"></span><span class="lbl">Lưu thay đổi</span></button>
+    </div>
+  </form>
+</dialog>
+
+<!-- ============ Add modal ============ -->
+<dialog class="modal" id="addDlg" aria-labelledby="addTitle">
+  <form id="addForm" novalidate style="display:contents">
+    <div class="dlg-head">
+      <div style="flex:1">
+        <h2 id="addTitle">Thêm system</h2>
+        <div class="sub">System mới dùng auth cookie; write, debug, API đều tắt cho tới khi bạn bật trong Edit.</div>
+      </div>
+      <button class="btn ghost icon" type="button" data-close aria-label="Đóng"><span data-icon="x"></span></button>
+    </div>
+    <div class="dlg-body">
+      <div class="tabs" role="tablist" aria-label="Cách đăng nhập">
+        <button class="tab" role="tab" type="button" id="tab-browser" aria-selected="true" aria-controls="addFields" data-mode="browser">
+          <span data-icon="globe"></span><span><b>Browser login</b><small>Đăng nhập trong Chrome · tới 3 phút</small></span>
+        </button>
+        <button class="tab" role="tab" type="button" id="tab-headless" aria-selected="false" aria-controls="addFields" data-mode="headless" tabindex="-1">
+          <span data-icon="key"></span><span><b>User / Password</b><small>Đăng nhập ngầm · ~30 giây</small></span>
+        </button>
+      </div>
+
+      <fieldset id="addFields" role="tabpanel" aria-labelledby="tab-browser" style="display:flex;flex-direction:column;gap:12px">
+        <div class="grid2">
+          <div class="field">
+            <label for="a-name">Name <span class="req" aria-hidden="true">*</span></label>
+            <input class="input mono" id="a-name" required placeholder="MTC-100" autocomplete="off" spellcheck="false" aria-describedby="a-name-help">
+            <span class="help" id="a-name-help">ID duy nhất, không đổi được sau này.</span>
+            <span class="ferr" id="a-name-err" hidden></span>
+          </div>
+          <div class="field">
+            <label for="a-client">Client</label>
+            <input class="input mono" id="a-client" placeholder="001" autocomplete="off">
+          </div>
+        </div>
+        <div class="grid3">
+          <div class="field">
+            <label for="a-url">URL tenant <span class="req" aria-hidden="true">*</span></label>
+            <input class="input mono" id="a-url" type="url" required placeholder="https://my000000.s4hana.cloud.sap" autocomplete="off" spellcheck="false">
+            <span class="ferr" id="a-url-err" hidden></span>
+          </div>
+          <div class="field" style="grid-column: span 2">
+            <label for="a-language">Language</label>
+            <input class="input mono" id="a-language" placeholder="EN" autocomplete="off" maxlength="2" style="text-transform:uppercase">
+          </div>
+        </div>
+        <div class="grid2" id="a-cred" hidden>
+          <div class="field">
+            <label for="a-username">Username (IAS) <span class="req" aria-hidden="true">*</span></label>
+            <input class="input" id="a-username" autocomplete="off" placeholder="name@company.com" spellcheck="false">
+            <span class="ferr" id="a-username-err" hidden></span>
+          </div>
+          <div class="field">
+            <label for="a-password">Password <span class="req" aria-hidden="true">*</span></label>
+            <input class="input" id="a-password" type="password" autocomplete="new-password">
+            <span class="ferr" id="a-password-err" hidden></span>
+          </div>
+        </div>
+        <div class="note" id="a-note"><span data-icon="info"></span><p></p></div>
+        <div class="note warn" id="a-dup" hidden>
+          <span data-icon="warn"></span>
+          <div>
+            <p><b>System <span class="mono" id="a-dup-name"></span> đã tồn tại.</b> Gửi đi sẽ <b>ghi đè</b> system cũ — kể cả quyền write/debug và cấu hình API.</p>
+            <label class="check"><input type="checkbox" id="a-dup-ok"> Tôi hiểu, ghi đè system này</label>
+          </div>
+        </div>
+      </fieldset>
+
+      <div class="progress" id="addProgress" hidden role="status" aria-live="polite">
+        <span class="spinner big-spin"></span>
+        <div style="flex:1">
+          <h3 id="addProgTitle"></h3>
+          <p id="addProgText"></p>
+          <div class="bar"><i id="addBar" style="width:0"></i></div>
+          <p class="mono" style="margin-top:6px;font-size:12px" id="addElapsed"></p>
+        </div>
+      </div>
+      <div class="form-error" id="addErr" role="alert" hidden><span data-icon="alert"></span><pre></pre></div>
+    </div>
+    <div class="dlg-foot">
+      <button class="btn" type="button" data-close id="addCancel">Huỷ</button>
+      <button class="btn primary" type="submit" id="addSubmit"><span data-icon="globe"></span><span class="lbl">Mở Chrome &amp; đăng nhập</span></button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toasts" id="toasts" role="region" aria-label="Thông báo" aria-live="polite"></div>
 
 <script>
-let TAB = 'browser';
-const $ = id => document.getElementById(id);
+'use strict';
+/* ================= helpers ================= */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 
-const HINTS = {
-  browser: "Opens a Chrome window to the URL; log in to IAS there and cookies are captured automatically. No password stored.",
-  headless: "Automatic background login with user/password. Fast, but the password is sent through the form — use on a personal machine only."
+const ICONS = {
+  logo: 'M8 7l-5 5 5 5M16 7l5 5-5 5M13.5 4l-3 16',
+  plus: 'M12 5v14M5 12h14',
+  edit: 'M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4',
+  test: 'M3 12h4l2.5-6 5 12 2.5-6h4',
+  refresh: 'M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5',
+  trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',
+  x: 'M6 6l12 12M18 6L6 18',
+  copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
+  warn: 'M12 3.5l9.5 16.5h-19L12 3.5zM12 10v4.5M12 17.2v.3',
+  alert: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7.5v5.5M12 16.2v.3',
+  check: 'M5 12.5l4.5 4.5L19 7.5',
+  okc: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM8 12.5l3 3 5-6',
+  info: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5.5M12 7.8v.3',
+  plug: 'M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0V8zM12 17v4',
+  globe: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c2.8 3 2.8 15 0 18M12 3c-2.8 3-2.8 15 0 18',
+  key: 'M14.5 4a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM10.6 13.4L3 21M6 18l2.5 2.5M3 21l2-2',
+  lock: 'M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3',
+  unlock: 'M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 6.8-1.2',
+  pen: 'M4 20h4L19 9l-4-4L4 16v4z',
+  bug: 'M8 9a4 4 0 0 1 8 0v5a4 4 0 0 1-8 0V9zM12 9v9M4 13h4M16 13h4M5 7l3 2M19 7l-3 2M5 19l3-2M19 19l-3-2',
+  api: 'M4 7h16M4 12h16M4 17h10M18 15l3 2-3 2',
+  offline: 'M3 3l18 18M8.5 16.5a5 5 0 0 1 7 0M5 13a10 10 0 0 1 4.5-2.6M19 13a10 10 0 0 0-2.2-1.6M2 9.5a15 15 0 0 1 4.6-3M22 9.5A15 15 0 0 0 10.5 5.1M12 20v.01',
+  server: 'M4 4h16v6H4zM4 14h16v6H4zM8 7h.01M8 17h.01',
+  chrome: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zM12 8.5h8.2M9 13.8L4.8 6.6M15 13.8l-4 7.1',
 };
-const CREDS_NOTE = {
-  browser: "Optional — saved so Refresh can sign in silently without prompting again.",
-  headless: "Required — used for automatic sign-in."
-};
-
-function toast(msg, kind){
-  const t = document.createElement('div');
-  t.className = 'toast ' + (kind||'');
-  t.textContent = msg;
-  $('toast').appendChild(t);
-  setTimeout(()=>t.remove(), kind==='err'?9000:5000);
+function icon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'i');
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  p.setAttribute('d', ICONS[name] || '');
+  svg.appendChild(p);
+  return svg;
+}
+function hydrateIcons(root = document) {
+  $$('[data-icon]', root).forEach(el => { el.replaceWith(icon(el.dataset.icon)); });
 }
 
-const LABELS = {browser:'Open login window', headless:'Log in & save'};
-document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
-  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
-  t.classList.add('active'); TAB = t.dataset.tab;
-  const showCreds = TAB==='headless';
-  $('creds').classList.toggle('hide', !showCreds);
-  if(showCreds) $('creds-note').textContent = CREDS_NOTE[TAB];
-  $('submit').textContent = LABELS[TAB];
-  $('hint').textContent = HINTS[TAB];
+/** Safe element builder: strings are always inserted as text nodes. */
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'text') el.textContent = v;
+    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? '' : String(v));
+  }
+  for (const c of children.flat()) {
+    if (c == null || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+const isOk = s => typeof s === 'string' && /^OK\b/.test(s.trim());
+const fmtSecs = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+const fmtTime = d => d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const nowSecs = start => Math.max(0, Math.floor((Date.now() - start) / 1000));
+
+/* ================= API ================= */
+class NetError extends Error {}
+async function api(method, path, body) {
+  const opt = { method, headers: { 'Accept': 'application/json' } };
+  if (body !== undefined) {
+    opt.headers['Content-Type'] = 'application/json';
+    opt.body = JSON.stringify(body);
+  }
+  let res;
+  try { res = await fetch(path, opt); }
+  catch (e) { setServer(false); throw new NetError('Error: không kết nối được server — ' + (e && e.message || 'network error')); }
+  setServer(true);
+  let data = null;
+  try { data = await res.json(); } catch (_) { /* non-JSON */ }
+  if (!res.ok && !(data && (data.result || data.error))) throw new Error(`Error: HTTP ${res.status}`);
+  return data || {};
+}
+const resultText = (data, fallbackOk = 'OK') =>
+  data.result || (data.error ? 'Error: ' + data.error : (data.ok === false ? 'Error: thao tác thất bại' : fallbackOk));
+
+/* ================= state ================= */
+const state = {
+  systems: [],
+  load: 'loading',          // loading | ready | error
+  busy: new Map(),          // name -> { action, start }
+  tests: new Map(),         // name -> { status:'ok'|'err', msg, at }
+  confirmDelete: null,
+  add: null,                // { name, mode, start } while add request runs
+};
+const findSys = name => state.systems.find(s => s.name === name);
+
+/* ================= server indicator ================= */
+$('#hostText').textContent = location.host;
+$('#netHost').textContent = location.host;
+function setServer(online) {
+  const d = $('#hostDot');
+  d.className = 'dot ' + (online ? 'ok' : 'err');
+  $('#host').title = online ? 'Server đang phản hồi' : 'Server không phản hồi';
+}
+
+/* ================= toasts ================= */
+function toast(text, opts = {}) {
+  const ok = opts.kind ? opts.kind === 'ok' : isOk(text);
+  const life = ok ? 5000 : 9000;
+  const msg = h('p', { class: 't-msg', text });
+  const copyBtn = h('button', { class: 'btn ghost icon', type: 'button', 'aria-label': 'Copy nội dung', title: 'Copy' }, icon('copy'));
+  const closeBtn = h('button', { class: 'btn ghost icon', type: 'button', 'aria-label': 'Đóng thông báo', title: 'Đóng' }, icon('x'));
+  const bar = h('span', { class: 'life' });
+  const el = h('div', { class: 'toast ' + (ok ? 'ok' : 'err'), role: ok ? 'status' : 'alert' },
+    icon(ok ? 'okc' : 'alert'), msg, h('div', { class: 't-actions' }, copyBtn, closeBtn), bar);
+  if (opts.action) {
+    const a = h('button', { class: 'btn sm', type: 'button', onclick: () => { close(); opts.action.run(); } }, opts.action.label);
+    el.insertBefore(h('div', { class: 't-extra' }, a), bar);
+  }
+  let remaining = life, started = Date.now(), timer = null, paused = false;
+  const tick = () => { bar.style.width = (Math.max(0, remaining - (Date.now() - started)) / life * 100) + '%'; };
+  let raf;
+  const loop = () => { if (!paused) tick(); raf = requestAnimationFrame(loop); };
+  const resume = () => { if (!paused) return; paused = false; started = Date.now(); timer = setTimeout(close, remaining); };
+  const pause = () => { if (paused) return; paused = true; clearTimeout(timer); remaining -= Date.now() - started; };
+  function close() { clearTimeout(timer); cancelAnimationFrame(raf); el.remove(); }
+  el.addEventListener('mouseenter', pause);
+  el.addEventListener('mouseleave', () => { if (!el.contains(document.activeElement)) resume(); });
+  el.addEventListener('focusin', pause);
+  el.addEventListener('focusout', e => { if (!el.contains(e.relatedTarget) && !el.matches(':hover')) resume(); });
+  // text selection inside the toast pauses it too
+  msg.addEventListener('mousedown', pause);
+  closeBtn.addEventListener('click', close);
+  copyBtn.addEventListener('click', async () => {
+    await copyText(text);
+    copyBtn.replaceChildren(icon('check'));
+    setTimeout(() => copyBtn.replaceChildren(icon('copy')), 1200);
+  });
+  $('#toasts').append(el);
+  timer = setTimeout(close, life);
+  loop();
+  return el;
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return; } catch (_) {}
+  const ta = h('textarea', { style: 'position:fixed;opacity:0' }); ta.value = text;
+  document.body.append(ta); ta.select(); try { document.execCommand('copy'); } catch (_) {} ta.remove();
+}
+
+/* ================= list ================= */
+async function loadSystems({ quiet = false } = {}) {
+  if (!quiet && !state.systems.length) { state.load = 'loading'; renderList(); }
+  const btn = $('#reloadBtn');
+  btn.disabled = true;
+  try {
+    const data = await api('GET', '/api/systems');
+    state.systems = Array.isArray(data.systems) ? data.systems : [];
+    state.systems.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    state.load = 'ready';
+    $('#netBanner').hidden = true;
+  } catch (e) {
+    state.load = state.systems.length ? 'ready' : 'error';
+    $('#netBanner').hidden = false;
+  } finally {
+    btn.disabled = false;
+  }
+  renderList();
+}
+
+function renderSummary() {
+  const s = state.systems;
+  const el = $('#summary');
+  if (state.load !== 'ready') { el.textContent = state.load === 'loading' ? 'Đang tải…' : ''; return; }
+  const n = (f) => s.filter(f).length;
+  const item = (num, label) => h('span', null, h('b', { text: String(num) }), ' ' + label);
+  el.replaceChildren(
+    item(s.length, 'system'),
+    item(n(x => x.allow_write), 'bật write'),
+    item(n(x => x.allow_debug), 'bật debug'),
+    item(n(hasApi), 'có API'),
+  );
+}
+
+function renderList() {
+  renderSummary();
+  const list = $('#list');
+  const focusKey = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.key;
+  if (state.load === 'loading') {
+    list.replaceChildren(...[0, 1, 2].map(() => h('li', { class: 'skel', 'aria-hidden': 'true' })));
+    return;
+  }
+  if (!state.systems.length) {
+    if (state.load === 'error') { list.replaceChildren(); return; }
+    list.replaceChildren(h('li', { class: 'empty' },
+      h('div', { class: 'empty-art' }, icon('server')),
+      h('h2', { text: 'Chưa có system nào' }),
+      h('p', { text: 'Thêm một hệ SAP S/4HANA Cloud để agent có thể đọc, sửa và debug code ABAP. Bạn sẽ đăng nhập một lần để lấy cookie phiên.' }),
+      h('button', { class: 'btn primary', type: 'button', 'data-key': 'empty-add', onclick: () => openAdd() }, icon('plus'), 'Thêm system đầu tiên'),
+    ));
+  } else {
+    list.replaceChildren(...state.systems.map(renderRow));
+  }
+  if (focusKey) { const el = list.querySelector(`[data-key="${CSS.escape(focusKey)}"]`); if (el) el.focus(); }
+}
+
+function badge(cls, ic, text, title) {
+  return h('span', { class: 'badge ' + cls, title }, ic ? icon(ic) : null, text);
+}
+
+function busyMessage(action, sys, secs) {
+  if (action === 'test') return ['Đang kiểm tra kết nối…', ''];
+  if (action === 'delete') return ['Đang xoá…', ''];
+  if (action === 'refresh') {
+    const silent = sys && sys.has_password && sys.username;
+    if (silent && secs < 45) return ['Đang đăng nhập ngầm để lấy cookie mới…', 'Thường mất khoảng 30 giây. Nếu thất bại, cửa sổ Chrome sẽ mở để bạn tự đăng nhập.'];
+    return ['Hãy đăng nhập trong cửa sổ Chrome vừa mở', 'Cookie sẽ được lưu tự động sau khi đăng nhập xong. Có thể mất tới 3 phút.'];
+  }
+  return ['Đang xử lý…', ''];
+}
+
+function renderRow(s) {
+  const name = s.name;
+  const busy = state.busy.get(name);
+  const test = state.tests.get(name);
+  const isCookie = (s.auth || 'cookie') === 'cookie';
+  const dotCls = busy ? 'busy' : test ? test.status : '';
+  const dotLabel = busy ? 'Đang chạy' : test ? (test.status === 'ok' ? 'Test OK' : 'Test lỗi') : 'Chưa test';
+
+  const title = h('div', { class: 'sys-title' },
+    h('span', { class: 'sys-name', text: name }),
+    badge('', isCookie ? 'chrome' : 'lock', s.auth || 'cookie', 'Cách xác thực'),
+    s.allow_write ? badge('write', 'pen', 'write', 'Agent được phép ghi code') : null,
+    s.allow_debug ? badge('debug', 'bug', 'debug', 'Agent được phép debug / chạy code') : null,
+    hasApi(s) ? badge('api', 'api', 'api', 'Đã cấu hình API (SOAP/OData)') : null,
+  );
+  const meta = h('div', { class: 'sys-meta' },
+    h('span', { class: 'url', text: s.url || '—' }),
+    h('span', { class: 'sep', text: '·', 'aria-hidden': 'true' }),
+    h('span', null, 'client ', h('b', { class: 'mono', text: s.client || '001' })),
+    h('span', { class: 'sep', text: '·', 'aria-hidden': 'true' }),
+    h('span', null, h('b', { class: 'mono', text: s.language || 'EN' })),
+    isCookie ? h('span', { class: 'sep', text: '·', 'aria-hidden': 'true' }) : null,
+    isCookie ? (s.has_password
+      ? h('span', { class: 'pw saved', title: 'Refresh sẽ tự đăng nhập ngầm' }, icon('key'), 'Đã lưu password')
+      : h('span', { class: 'pw', title: 'Refresh sẽ mở Chrome để bạn đăng nhập' }, icon('key'), 'Chưa lưu password')) : null,
+  );
+
+  const row = h('li', { class: 'sys' + (state.confirmDelete === name ? ' confirming' : ''), 'aria-label': 'System ' + name },
+    h('span', { class: 'dot ' + dotCls, role: 'img', 'aria-label': dotLabel, title: dotLabel }),
+    h('div', { style: 'min-width:0' }, title, meta),
+  );
+
+  // actions / inline delete confirmation
+  if (state.confirmDelete === name) {
+    row.append(h('div', { class: 'confirm', role: 'group', 'aria-label': 'Xác nhận xoá' },
+      h('span', null, 'Xoá ', h('b', { text: name }), '? Không hoàn tác được.'),
+      h('button', { class: 'btn sm', type: 'button', 'data-key': 'cancel-del:' + name, onclick: () => { state.confirmDelete = null; renderList(); focusKey('del:' + name); } }, 'Huỷ'),
+      h('button', { class: 'btn sm danger', type: 'button', 'data-key': 'confirm-del:' + name, onclick: () => doDelete(name) }, icon('trash'), 'Xoá vĩnh viễn'),
+    ));
+  } else {
+    const act = (key, label, ic, fn, extra = {}) => {
+      const running = busy && busy.action === key;
+      const b = h('button', {
+        class: 'btn sm ' + (key === 'delete' ? 'ghost del' : key === 'edit' ? '' : 'ghost'),
+        type: 'button', 'data-key': key.slice(0, 3) + ':' + name,
+        disabled: running || extra.disabled, 'aria-busy': running ? 'true' : null, title: extra.title,
+        onclick: fn,
+      }, running ? h('span', { class: 'spinner' }) : icon(ic), running ? extra.busyLabel || label : label);
+      return b;
+    };
+    row.append(h('div', { class: 'actions' },
+      act('edit', 'Edit', 'edit', () => openEdit(name)),
+      act('test', 'Test', 'test', () => doTest(name), { busyLabel: 'Đang test' }),
+      act('refresh', 'Refresh', 'refresh', () => doRefresh(name), {
+        busyLabel: 'Đang đăng nhập', disabled: !isCookie,
+        title: isCookie ? 'Đăng nhập lại để lấy cookie mới' : 'Chỉ dùng cho system auth = cookie',
+      }),
+      act('delete', 'Delete', 'trash', () => { state.confirmDelete = name; renderList(); focusKey('cancel-del:' + name); }, { busyLabel: 'Đang xoá' }),
+    ));
+  }
+
+  // status line
+  if (busy) {
+    const secs = nowSecs(busy.start);
+    const [m, hint] = busyMessage(busy.action, s, secs);
+    row.append(h('div', { class: 'status-line busy', role: 'status', 'data-busy': name },
+      h('span', { class: 'spinner' }),
+      h('span', { class: 'msg' }, h('span', { class: 'bm', text: m }), h('span', { class: 'hint bh', text: hint, hidden: !hint })),
+      h('span', { class: 'elapsed', text: fmtSecs(secs) }),
+    ));
+  } else if (test && test.status === 'err') {
+    const expired = /session expired/i.test(test.msg);
+    row.append(h('div', { class: 'status-line err' },
+      icon('alert'),
+      h('span', { class: 'msg' }, test.msg,
+        expired ? h('span', { class: 'hint', text: 'Cookie đã hết hạn — bấm Refresh để đăng nhập lại.' }) : null),
+      expired && isCookie ? h('button', { class: 'btn sm', type: 'button', 'data-key': 'fix:' + name, onclick: () => doRefresh(name) }, icon('refresh'), 'Refresh ngay') : null,
+      h('button', { class: 'btn ghost icon sm', type: 'button', 'aria-label': 'Copy lỗi', title: 'Copy', onclick: () => copyText(test.msg) }, icon('copy')),
+    ));
+  } else if (test && test.status === 'ok') {
+    row.append(h('div', { class: 'status-line ok' }, icon('check'), h('span', { class: 'msg', text: 'Kết nối OK · ' + fmtTime(test.at) })));
+  }
+  return row;
+}
+function focusKey(k) { const el = document.querySelector(`[data-key="${CSS.escape(k)}"]`); if (el) el.focus(); }
+
+// ticker for long-running states
+setInterval(() => {
+  $$('[data-busy]').forEach(el => {
+    const name = el.dataset.busy, b = state.busy.get(name);
+    if (!b) return;
+    const secs = nowSecs(b.start);
+    const [m, hint] = busyMessage(b.action, findSys(name), secs);
+    $('.elapsed', el).textContent = fmtSecs(secs);
+    const bm = $('.bm', el), bh = $('.bh', el);
+    if (bm.textContent !== m) bm.textContent = m;
+    if (bh.textContent !== hint) { bh.textContent = hint; bh.hidden = !hint; }
+  });
+  if (state.add) renderAddProgress();
+}, 1000);
+
+/* ================= row actions ================= */
+async function runRowAction(name, action, fn) {
+  if (state.busy.has(name) && state.busy.get(name).action === action) return;
+  state.busy.set(name, { action, start: Date.now() });
+  renderList();
+  try { return await fn(); }
+  finally { state.busy.delete(name); renderList(); }
+}
+async function doTest(name) {
+  await runRowAction(name, 'test', async () => {
+    let text;
+    try { text = resultText(await api('POST', `/api/systems/${encodeURIComponent(name)}/test`), 'OK'); }
+    catch (e) { text = e.message; }
+    state.tests.set(name, { status: isOk(text) ? 'ok' : 'err', msg: text, at: new Date() });
+    toast(`${name}: ${text}`, { kind: isOk(text) ? 'ok' : 'err' });
+  });
+}
+async function doRefresh(name) {
+  await runRowAction(name, 'refresh', async () => {
+    let text;
+    try { text = resultText(await api('POST', `/api/systems/${encodeURIComponent(name)}/refresh`, {})); }
+    catch (e) { text = e.message; }
+    if (isOk(text)) state.tests.delete(name);
+    toast(`${name}: ${text}`, isOk(text) ? { kind: 'ok', action: { label: 'Test kết nối', run: () => doTest(name) } } : { kind: 'err' });
+  });
+}
+async function doDelete(name) {
+  state.confirmDelete = null;
+  await runRowAction(name, 'delete', async () => {
+    try {
+      const data = await api('DELETE', `/api/systems/${encodeURIComponent(name)}`);
+      if (data.ok === false) throw new Error(resultText(data));
+      state.tests.delete(name);
+      state.systems = state.systems.filter(s => s.name !== name);
+      toast(`OK: đã xoá ${name}`);
+    } catch (e) { toast(e.message.startsWith('Error') ? e.message : 'Error: ' + e.message); }
+  });
+  loadSystems({ quiet: true });
+}
+
+/* ================= chips input ================= */
+function makeChips(container) {
+  const id = container.id + '-in';
+  let values = [];
+  const input = h('input', { id, type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: container.dataset.placeholder });
+  const render = () => {
+    container.replaceChildren(...values.map((v, i) => h('span', { class: 'chip' }, v,
+      h('button', { type: 'button', 'aria-label': 'Bỏ ' + v, onclick: (e) => { e.stopPropagation(); values.splice(i, 1); render(); input.focus(); } }, icon('x')))), input);
+    input.placeholder = values.length ? 'Thêm…' : container.dataset.placeholder;
+  };
+  const add = raw => {
+    raw.split(/[,\s]+/).map(x => x.trim()).filter(Boolean).forEach(v => { if (!values.includes(v)) values.push(v); });
+    input.value = ''; render(); input.focus();
+  };
+  input.addEventListener('keydown', e => {
+    if ((e.key === 'Enter' || e.key === ',') && input.value.trim()) { e.preventDefault(); add(input.value); }
+    else if (e.key === 'Enter' && !(e.ctrlKey || e.metaKey)) { e.preventDefault(); }
+    else if (e.key === 'Backspace' && !input.value && values.length) { values.pop(); render(); input.focus(); }
+  });
+  input.addEventListener('paste', e => {
+    const t = (e.clipboardData || window.clipboardData).getData('text');
+    if (/[,\s]/.test(t)) { e.preventDefault(); add(t); }
+  });
+  input.addEventListener('blur', () => { if (input.value.trim()) { const v = input.value; input.value = ''; v.split(/[,\s]+/).filter(Boolean).forEach(x => { if (!values.includes(x)) values.push(x); }); render(); } });
+  container.addEventListener('click', e => { if (e.target === container) input.focus(); });
+  render();
+  return {
+    get: () => { if (input.value.trim()) { add(input.value); } return values.slice(); },
+    set: arr => { values = (arr || []).map(String).filter(Boolean); input.value = ''; render(); },
+  };
+}
+const chipsPackages = makeChips($('#e-packages'));
+const chipsObjects = makeChips($('#e-objects'));
+const toList = v => Array.isArray(v) ? v : (typeof v === 'string' && v ? v.split(',').map(x => x.trim()).filter(Boolean) : []);
+
+/* ================= dialogs: shared ================= */
+$$('dialog').forEach(d => {
+  d.addEventListener('click', e => { if (e.target === d) d.close(); }); // backdrop click
+  $$('[data-close]', d).forEach(b => b.addEventListener('click', () => d.close()));
 });
-$('hint').textContent = HINTS.browser;
-$('submit').textContent = LABELS.browser;
 
-async function load(){
-  const box = $('systems');
-  const { systems } = await (await fetch('/api/systems')).json();
-  if(!systems.length){ box.innerHTML='<div class="empty">No systems yet. Add one below ↓</div>'; return; }
-  box.innerHTML='';
-  for(const s of systems){
-    const el = document.createElement('div');
-    el.className='sys'; el.id='sys-'+s.name;
-    el.innerHTML=`<span class="dot"></span>
-      <div class="meta">
-        <div class="name">${s.name} <span class="tag">${s.auth}</span></div>
-        <div class="sub">${s.url} · client ${s.client} · ${s.language}</div>
-      </div>
-      <div class="row">
-        <button class="btn" data-a="test" data-n="${s.name}">Test</button>
-        <button class="btn" data-a="refresh" data-n="${s.name}">Refresh</button>
-        <button class="btn danger" data-a="del" data-n="${s.name}">Delete</button>
-      </div>`;
-    box.appendChild(el);
+/* ================= Edit ================= */
+const editDlg = $('#editDlg');
+let editing = null;
+function setFieldError(id, msg) {
+  const input = $('#' + id), err = $('#' + id + '-err');
+  if (input) input.setAttribute('aria-invalid', msg ? 'true' : 'false');
+  if (err) { err.textContent = msg || ''; err.hidden = !msg; if (msg) input.setAttribute('aria-describedby', id + '-err'); }
+}
+function pwTag(tagEl, input, saved) {
+  tagEl.textContent = saved ? 'đã lưu' : 'chưa lưu';
+  tagEl.className = 'tag' + (saved ? '' : ' none');
+  input.value = '';
+  input.placeholder = saved ? 'Đã lưu — để trống để giữ nguyên' : 'Chưa có password';
+}
+function syncRisk() {
+  $('#g-write').classList.toggle('risk-on', $('#e-allow-write').checked);
+  $('#g-debug').classList.toggle('risk-on', $('#e-allow-debug').checked);
+}
+$('#e-allow-write').addEventListener('change', syncRisk);
+$('#e-allow-debug').addEventListener('change', syncRisk);
+
+function openEdit(name) {
+  const s = findSys(name);
+  if (!s) { toast('Error: không tìm thấy system ' + name); return; }
+  editing = name;
+  $('#eName').textContent = s.name;
+  $('#eAuth').textContent = s.auth || 'cookie';
+  $('#eCookie').textContent = s.cookie_file || '—';
+  $('#e-url').value = s.url || '';
+  $('#e-client').value = s.client || '';
+  $('#e-language').value = s.language || '';
+  $('#e-username').value = s.username || '';
+  pwTag($('#e-pw-tag'), $('#e-password'), !!s.has_password);
+  $('#e-allow-write').checked = !!s.allow_write;
+  chipsPackages.set(toList(s.write_packages));
+  chipsObjects.set(toList(s.write_objects));
+  $('#e-allow-debug').checked = !!s.allow_debug;
+  $('#e-debug-timeout').value = s.debug_timeout ?? 600;
+  $('#e-debug-listen').value = s.debug_listen_seconds ?? 120;
+  $('#e-debug-user').value = s.debug_user || '';
+  $('#e-api-url').value = s.api_url || '';
+  shownDefaultApi = '';
+  syncApiUrl();
+  $('#e-api-username').value = s.api_username || '';
+  pwTag($('#e-apipw-tag'), $('#e-api-password'), !!s.has_api_password);
+  ['e-url', 'e-debug-timeout', 'e-debug-listen', 'e-api-url'].forEach(id => setFieldError(id, ''));
+  $('#editErr').hidden = true;
+  syncRisk();
+  editDlg.showModal();
+  $('#e-url').focus();
+}
+editDlg.addEventListener('close', () => { const n = editing; editing = null; if (n) focusKey('edi:' + n); });
+editDlg.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('#editForm').requestSubmit(); } });
+
+const validUrl = v => { try { const u = new URL(v); return u.protocol === 'https:' || u.protocol === 'http:'; } catch (_) { return false; } };
+const posInt = v => /^\d+$/.test(String(v).trim()) && parseInt(v, 10) > 0;
+
+// S/4HANA Cloud: API host = system host + "-api". Blank API URL → the server uses the same.
+function defaultApiUrl(url) {
+  try {
+    const u = new URL(url), [first, ...rest] = u.hostname.split('.');
+    return rest.join('.') === 's4hana.cloud.sap' && !first.endsWith('-api')
+      ? `${u.protocol}//${first}-api.${rest.join('.')}` : '';
+  } catch (_) { return ''; }
+}
+function hasApi(s) { return !!((s.api_url || defaultApiUrl(s.url)) && s.api_username); }
+// The API URL field follows the tenant URL until the user types their own.
+let shownDefaultApi = '';
+function syncApiUrl() {
+  const api = $('#e-api-url'), d = defaultApiUrl($('#e-url').value.trim());
+  if (!api.value.trim() || api.value.trim() === shownDefaultApi) api.value = d;
+  shownDefaultApi = d;
+}
+$('#e-url').addEventListener('input', syncApiUrl);
+
+$('#editForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  if (!editing) return;
+  const url = $('#e-url').value.trim();
+  const apiUrl = $('#e-api-url').value.trim();
+  const dt = $('#e-debug-timeout').value, dl = $('#e-debug-listen').value;
+  const errs = {
+    'e-url': !url ? 'Bắt buộc nhập URL.' : !validUrl(url) ? 'URL không hợp lệ (cần https://…).' : '',
+    'e-api-url': apiUrl && !validUrl(apiUrl) ? 'URL không hợp lệ.' : '',
+    'e-debug-timeout': posInt(dt) ? '' : 'Nhập số nguyên lớn hơn 0.',
+    'e-debug-listen': posInt(dl) ? '' : 'Nhập số nguyên lớn hơn 0.',
+  };
+  let first = null;
+  for (const [id, m] of Object.entries(errs)) { setFieldError(id, m); if (m && !first) first = id; }
+  if (first) { $('#' + first).focus(); return; }
+
+  const orNull = v => { v = v.trim(); return v ? v : null; };
+  const body = {
+    name: editing,
+    url,
+    client: $('#e-client').value.trim() || '001',
+    language: ($('#e-language').value.trim() || 'EN').toUpperCase(),
+    username: orNull($('#e-username').value),
+    password: $('#e-password').value,           // '' = keep existing
+    allow_write: $('#e-allow-write').checked,
+    write_packages: chipsPackages.get().join(','),
+    write_objects: chipsObjects.get().join(','),
+    allow_debug: $('#e-allow-debug').checked,
+    debug_timeout: parseInt(dt, 10),
+    debug_listen_seconds: parseInt(dl, 10),
+    debug_user: orNull($('#e-debug-user').value.toUpperCase()),
+    // The default is not stored: the server derives it, so it follows a later URL change.
+    api_url: orNull(apiUrl === defaultApiUrl(url) ? '' : apiUrl),
+    api_username: orNull($('#e-api-username').value),
+    api_password: $('#e-api-password').value,   // '' = keep existing
+  };
+  const btn = $('#saveBtn');
+  btn.disabled = true; btn.setAttribute('aria-busy', 'true');
+  btn.replaceChildren(h('span', { class: 'spinner' }), 'Đang lưu…');
+  $('#editErr').hidden = true;
+  try {
+    const data = await api('POST', '/api/systems', body);
+    const text = resultText(data);
+    if (data.ok !== false && isOk(text)) {
+      toast(text);
+      editDlg.close();
+      await loadSystems({ quiet: true });
+    } else { showFormError('#editErr', text); }
+  } catch (err) { showFormError('#editErr', err.message); }
+  finally {
+    btn.disabled = false; btn.removeAttribute('aria-busy');
+    btn.replaceChildren(icon('check'), h('span', { class: 'lbl', text: 'Lưu thay đổi' }));
   }
+});
+function showFormError(sel, text) {
+  const box = $(sel);
+  $('pre', box).textContent = text;
+  box.hidden = false;
+  box.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
 
-async function call(url, opts, btn){
-  let old; if(btn){ old=btn.textContent; btn.disabled=true; btn.innerHTML='<span class="spin"></span>'+old; }
-  try{ return await (await fetch(url, opts)).json(); }
-  finally{ if(btn){ btn.disabled=false; btn.textContent=old; } }
+/* ================= Add ================= */
+const addDlg = $('#addDlg');
+let addMode = 'browser';
+const MODE = {
+  browser: {
+    note: 'Sau khi bấm, một cửa sổ Chrome sẽ mở trên máy. Đăng nhập IAS trong cửa sổ đó — cookie được lưu tự động. Password không được lưu, nên Refresh sau này cũng sẽ mở Chrome.',
+    submit: 'Mở Chrome & đăng nhập', icon: 'globe', expect: 180,
+    progTitle: 'Hãy đăng nhập trong cửa sổ Chrome vừa mở',
+    progText: 'Hoàn tất đăng nhập IAS trong Chrome; trang này sẽ tự cập nhật khi cookie được lưu. Có thể mất tới 3 phút.',
+  },
+  headless: {
+    note: 'Server đăng nhập ngầm bằng username/password (khoảng 30 giây). Password được lưu lại để Refresh tự đăng nhập sau này.',
+    submit: 'Đăng nhập & lưu', icon: 'key', expect: 30,
+    progTitle: 'Đang đăng nhập ngầm…',
+    progText: 'Server đang đăng nhập IAS và lấy cookie phiên. Thường mất khoảng 30 giây.',
+  },
+};
+function setMode(mode, focus) {
+  addMode = mode;
+  $$('.tab', addDlg).forEach(t => {
+    const on = t.dataset.mode === mode;
+    t.setAttribute('aria-selected', on ? 'true' : 'false');
+    t.tabIndex = on ? 0 : -1;
+    if (on && focus) t.focus();
+  });
+  $('#addFields').setAttribute('aria-labelledby', 'tab-' + mode);
+  $('#a-cred').hidden = mode !== 'headless';
+  $('p', $('#a-note')).textContent = MODE[mode].note;
+  updateAddSubmit();
+}
+$$('.tab', addDlg).forEach(t => {
+  t.addEventListener('click', () => setMode(t.dataset.mode));
+  t.addEventListener('keydown', e => {
+    if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+      e.preventDefault();
+      setMode(addMode === 'browser' ? 'headless' : 'browser', true);
+    }
+  });
+});
+function dupName() {
+  const n = $('#a-name').value.trim();
+  return n && findSys(n) ? n : null;
+}
+function updateAddSubmit() {
+  const dup = dupName();
+  $('#a-dup').hidden = !dup;
+  if (dup) $('#a-dup-name').textContent = dup;
+  const btn = $('#addSubmit');
+  if (state.add) return;
+  btn.className = 'btn ' + (dup ? 'danger' : 'primary');
+  btn.replaceChildren(icon(dup ? 'warn' : MODE[addMode].icon), h('span', { class: 'lbl', text: dup ? 'Ghi đè & đăng nhập' : MODE[addMode].submit }));
+  btn.disabled = !!dup && !$('#a-dup-ok').checked;
+}
+$('#a-name').addEventListener('input', () => { $('#a-dup-ok').checked = false; setFieldError('a-name', ''); updateAddSubmit(); });
+$('#a-dup-ok').addEventListener('change', updateAddSubmit);
+['a-url', 'a-username', 'a-password'].forEach(id => $('#' + id).addEventListener('input', () => setFieldError(id, '')));
+
+function openAdd() {
+  if (!state.add) {
+    $('#addForm').reset();
+    ['a-name', 'a-url', 'a-username', 'a-password'].forEach(id => setFieldError(id, ''));
+    $('#addErr').hidden = true;
+    setMode(addMode);
+  }
+  renderAddProgress();
+  addDlg.showModal();
+  if (!state.add) $('#a-name').focus();
+}
+$('#addBtn').addEventListener('click', openAdd);
+addDlg.addEventListener('close', () => $('#addBtn').focus());
+
+function renderAddProgress() {
+  const a = state.add;
+  const prog = $('#addProgress');
+  $('#addFields').disabled = !!a;
+  $$('.tab', addDlg).forEach(t => t.disabled = !!a);
+  prog.hidden = !a;
+  const addBtn = $('#addBtn');
+  if (!a) {
+    $('#addCancel').textContent = 'Huỷ';
+    addBtn.replaceChildren(icon('plus'), h('span', { class: 'lbl', text: 'Thêm system' }));
+    return;
+  }
+  const secs = nowSecs(a.start), m = MODE[a.mode];
+  let title = m.progTitle, text = m.progText;
+  if (a.mode === 'headless' && secs > 45) { title = 'Vẫn đang đăng nhập…'; text = 'Lâu hơn dự kiến. Nếu thất bại, server sẽ báo lỗi tại đây.'; }
+  $('#addProgTitle').textContent = title;
+  $('#addProgText').textContent = text;
+  $('#addElapsed').textContent = `${a.name} · ${fmtSecs(secs)} / ~${fmtSecs(m.expect)}`;
+  $('#addBar').style.width = Math.min(95, secs / m.expect * 100) + '%';
+  $('#addCancel').textContent = 'Ẩn (vẫn chạy nền)';
+  const sb = $('#addSubmit');
+  sb.disabled = true; sb.className = 'btn primary'; sb.setAttribute('aria-busy', 'true');
+  if (!sb.querySelector('.spinner')) sb.replaceChildren(h('span', { class: 'spinner' }), 'Đang chờ…');
+  if (!addBtn.querySelector('.spinner')) addBtn.replaceChildren(h('span', { class: 'spinner' }), h('span', { class: 'lbl' }, 'Đang thêm ', a.name, '…'));
 }
 
-document.addEventListener('click', async e=>{
-  const b = e.target.closest('button[data-a]'); if(!b) return;
-  const n = b.dataset.n, a = b.dataset.a;
-  if(a==='del'){
-    await fetch('/api/systems/'+n, {method:'DELETE'}); toast('Deleted '+n); load(); return;
-  }
-  if(a==='test'){
-    const r = await call('/api/systems/'+n+'/test', {method:'POST'}, b);
-    const row=$('sys-'+n); const ok=r.result==='OK';
-    row.classList.toggle('ok',ok); row.classList.toggle('err',!ok);
-    toast(n+': '+r.result, ok?'ok':'err'); return;
-  }
-  if(a==='refresh'){
-    toast('Re-authenticating '+n+'…');
-    const r = await call('/api/systems/'+n+'/refresh', {method:'POST'}, b);
-    toast(n+': '+r.result, r.result.startsWith('OK')?'ok':'err'); load(); return;
+$('#addForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  if (state.add) return;
+  const name = $('#a-name').value.trim();
+  const url = $('#a-url').value.trim();
+  const errs = {
+    'a-name': name ? (/\s/.test(name) ? 'Name không được chứa khoảng trắng.' : '') : 'Bắt buộc nhập name.',
+    'a-url': !url ? 'Bắt buộc nhập URL.' : !validUrl(url) ? 'URL không hợp lệ (cần https://…).' : '',
+    'a-username': addMode === 'headless' && !$('#a-username').value.trim() ? 'Bắt buộc với cách đăng nhập này.' : '',
+    'a-password': addMode === 'headless' && !$('#a-password').value ? 'Bắt buộc với cách đăng nhập này.' : '',
+  };
+  let first = null;
+  for (const [id, m] of Object.entries(errs)) { setFieldError(id, m); if (m && !first) first = id; }
+  if (first) { $('#' + first).focus(); return; }
+  if (dupName() && !$('#a-dup-ok').checked) { $('#a-dup-ok').focus(); return; }
+
+  const body = {
+    name, url,
+    client: $('#a-client').value.trim() || '001',
+    language: ($('#a-language').value.trim() || 'EN').toUpperCase(),
+    mode: addMode,
+  };
+  if (addMode === 'headless') { body.username = $('#a-username').value.trim(); body.password = $('#a-password').value; }
+
+  $('#addErr').hidden = true;
+  state.add = { name, mode: addMode, start: Date.now() };
+  renderAddProgress();
+  let text;
+  try { text = resultText(await api('POST', '/api/systems/login', body)); }
+  catch (err) { text = err.message; }
+  const mode = state.add.mode;
+  state.add = null;
+  $('#addSubmit').removeAttribute('aria-busy');
+  renderAddProgress();
+  updateAddSubmit();
+  if (isOk(text)) {
+    if (addDlg.open) addDlg.close();
+    $('#addForm').reset();
+    await loadSystems({ quiet: true });
+    toast(`${name}: ${text}`, { kind: 'ok', action: { label: 'Mở Edit để bật quyền', run: () => openEdit(name) } });
+  } else {
+    if (!addDlg.open) { toast(`${name}: ${text}`, { kind: 'err' }); }
+    showFormError('#addErr', text);
+    setMode(mode);
   }
 });
 
-$('submit').onclick = async ()=>{
-  const name=$('f-name').value.trim(), url=$('f-url').value.trim();
-  if(!name){ toast('Enter a name', 'err'); return; }
-  const base={ name, url, client:$('f-client').value.trim()||'001',
-               language:$('f-language').value.trim()||'EN' };
-  const btn=$('submit');
-
-  if(!url){ toast('Enter a URL', 'err'); return; }
-  const body={...base, mode:TAB};
-  if(TAB==='headless'){ body.username=$('f-user').value.trim(); body.password=$('f-pass').value; }
-  if(TAB==='browser') toast('Opening login window… sign in to IAS in the new window');
-  const r = await call('/api/systems/login', {method:'POST',
-    headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}, btn);
-  toast(name+': '+r.result, r.result.startsWith('OK')?'ok':'err');
-  if(r.result.startsWith('OK')) load();
-};
-
-load();
+/* ================= boot ================= */
+$('#reloadBtn').addEventListener('click', () => loadSystems());
+$('#retryBtn').addEventListener('click', () => loadSystems());
+hydrateIcons();
+setMode('browser');
+loadSystems();
 </script>
 </body>
 </html>

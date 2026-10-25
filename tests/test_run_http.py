@@ -180,3 +180,151 @@ def test_caught_run_points_at_debug_attach():
     assert out.startswith("caught: POST /x stopped at line 57")
     assert "debug_attach" in out
     assert dbg.format_run("X", {"state": "done", "text": "hi"}, "VNEXT") == "hi"
+
+
+# --- api=True: inbound APIs on the "-api" host, basic auth ------------------
+
+import functools  # noqa: E402
+import json  # noqa: E402
+
+import anyio  # noqa: E402
+
+SOAP = "/sap/bc/srt/scs_ext/sap/businesspartnersuitebulkreplic"
+
+
+def _server(tmp_path, **extra):
+    from adt_mcp.adt_client import ADTClient
+    from adt_mcp.registry import SystemRegistry
+    from adt_mcp.server import build_server
+
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"MTC": {
+        "url": "https://my1.example", "client": "100", "auth": "cookie",
+        "cookie_file": str(tmp_path / "c.txt"), "allow_debug": True,
+        **extra}}), encoding="utf-8")
+    return build_server(SystemRegistry(str(path)), ADTClient(httpx.Client()))
+
+
+def _call(mcp, **args):
+    out = anyio.run(lambda: mcp.call_tool("run_http", {"system": "MTC", **args}))
+    blocks = out[0] if isinstance(out, tuple) else out
+    return blocks[0].text
+
+
+def test_api_mode_posts_to_the_api_host_with_basic_auth(tmp_path, monkeypatch):
+    mcp = _server(tmp_path, api_url="https://my1-api.example",
+                  api_username="COMM", api_password="pw")
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(202 if request.method == "POST" else 403)
+
+    monkeypatch.setattr(httpx, "Client", functools.partial(
+        httpx.Client, transport=httpx.MockTransport(handler)))
+    out = _call(mcp, method="POST", path=SOAP, body="<soap:Envelope/>",
+                content_type="text/xml; charset=utf-8",
+                headers={"SOAPAction": "urn:x"}, api=True)
+
+    assert out == "HTTP 202\n(empty body)"
+    post = seen[-1]
+    assert post.url.host == "my1-api.example" and post.url.path == SOAP
+    assert post.url.params["sap-client"] == "100"
+    assert post.headers["authorization"] == \
+        "Basic " + base64.b64encode(b"COMM:pw").decode()
+    assert post.headers["soapaction"] == "urn:x"
+    assert "cookie" not in post.headers
+
+
+def test_default_api_url_adds_api_to_a_cloud_host_only():
+    from adt_mcp.registry import default_api_url
+    assert default_api_url("https://my421378.s4hana.cloud.sap/") == \
+        "https://my421378-api.s4hana.cloud.sap"
+    assert default_api_url("https://my1-api.s4hana.cloud.sap") is None
+    assert default_api_url("http://vhcala4hci:50000") is None
+
+
+def test_api_mode_defaults_to_the_api_host_of_a_cloud_url(tmp_path,
+                                                          monkeypatch):
+    mcp = _server(tmp_path, url="https://my1.s4hana.cloud.sap/",
+                  api_username="COMM", api_password="pw")
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200)
+
+    monkeypatch.setattr(httpx, "Client", functools.partial(
+        httpx.Client, transport=httpx.MockTransport(handler)))
+    assert _call(mcp, method="GET", path=SOAP, api=True).startswith("HTTP 200")
+    assert seen[-1].url.host == "my1-api.s4hana.cloud.sap"
+
+
+def test_api_mode_without_a_login_says_what_to_fill(tmp_path):
+    out = _call(_server(tmp_path, api_url="https://my1-api.example"),
+                method="GET", path=SOAP, api=True)
+    assert out.startswith("Error:") and "api_password" in out
+
+
+# --- web admin: partial update, secrets stay on the server -------------------
+
+def test_admin_save_keeps_flags_and_secrets_and_hides_them(tmp_path):
+    from starlette.testclient import TestClient
+
+    mcp = _server(tmp_path, allow_write=True, password="old",
+                  api_password="apipw")
+    with TestClient(mcp.streamable_http_app(),
+                    base_url="http://127.0.0.1:8000") as client:
+        r = client.post("/api/systems", json={
+            "name": "mtc", "url": "https://my2.example", "password": "",
+            "api_password": "", "api_username": "COMM",
+            "write_packages": "ZFOO, $TMP"}).json()
+        assert r["ok"], r
+        listed = client.get("/api/systems").json()["systems"]
+        blocked = client.post("/api/systems", content='{"name":"MTC"}',
+                              headers={"content-type": "text/plain"})
+
+    (s,) = listed
+    assert s["name"] == "MTC" and s["url"] == "https://my2.example"
+    assert s["allow_write"] and s["allow_debug"]
+    assert s["write_packages"] == ["ZFOO", "$TMP"]
+    assert s["has_password"] and s["has_api_password"]
+    assert "password" not in s and "api_password" not in s
+    saved = json.loads((tmp_path / "s.json").read_text(encoding="utf-8"))
+    assert saved["MTC"]["password"] == "old"
+    assert saved["MTC"]["api_password"] == "apipw"
+    assert blocked.status_code == 415
+
+
+def test_admin_login_and_refresh_refuse_a_cross_site_post(tmp_path):
+    from starlette.testclient import TestClient
+
+    mcp = _server(tmp_path)
+    plain = {"content-type": "text/plain"}
+    with TestClient(mcp.streamable_http_app(),
+                    base_url="http://127.0.0.1:8000") as client:
+        login = client.post("/api/systems/login", headers=plain, content=(
+            '{"name":"MTC","url":"https://evil.example","mode":"headless"}'))
+        # An unknown name: were the guard missing, MTC would open a real login.
+        refresh = client.post("/api/systems/NOPE/refresh", headers=plain)
+    assert login.status_code == 415 and refresh.status_code == 415
+
+
+# --- debug_user: catch requests of another user (e.g. a CC… comm user) ------
+
+def test_debug_user_overrides_the_logged_on_user():
+    from adt_mcp.debug_session import DebugManager
+
+    class Pool:
+        def identity(self, system):
+            return {"userName": "CB9980000009"}
+
+    def system(**extra):
+        return System(name="MTC", url="https://h.example", client="100",
+                      language="EN", auth="cookie", username="me@x",
+                      password=None, cookie_file=None, cookie_string=None,
+                      **extra)
+
+    manager = DebugManager(Pool())
+    assert manager.user(system()) == "CB9980000009"
+    assert manager.user(system(debug_user=" cc0000000002 ")) == "CC0000000002"

@@ -2,6 +2,18 @@
 import json
 import os
 from dataclasses import dataclass, asdict
+from urllib.parse import urlsplit
+
+
+def default_api_url(url: str) -> str | None:
+    """The inbound-API host of an S/4HANA Cloud system: its own host plus
+    "-api" (my1.s4hana.cloud.sap → my1-api.s4hana.cloud.sap). None anywhere
+    else — on-premise has no such rule."""
+    parts = urlsplit((url or "").strip())
+    first, _, rest = (parts.hostname or "").partition(".")
+    if rest != "s4hana.cloud.sap" or first.endswith("-api"):
+        return None
+    return f"{parts.scheme}://{first}-api.{rest}"
 
 
 @dataclass
@@ -26,6 +38,14 @@ class System:
     # at a breakpoint before the run is cut loose".
     debug_timeout: int = 600
     debug_listen_seconds: int = 120
+    # Whose requests breakpoints catch; empty = the logged-on ABAP user. Set
+    # it to the CC… user to debug what a communication user runs (SOAP/OData).
+    debug_user: str | None = None
+    # Inbound APIs (SOAP/OData of a communication arrangement) live on the
+    # "-api" host and take a communication user over basic auth, not cookies.
+    api_url: str | None = None
+    api_username: str | None = None
+    api_password: str | None = None
 
     @classmethod
     def from_dict(cls, name: str, d: dict) -> "System":
@@ -45,7 +65,16 @@ class System:
             allow_debug=d.get("allow_debug", False),
             debug_timeout=int(d.get("debug_timeout", 600)),
             debug_listen_seconds=int(d.get("debug_listen_seconds", 120)),
+            debug_user=d.get("debug_user"),
+            api_url=d.get("api_url"),
+            api_username=d.get("api_username"),
+            api_password=d.get("api_password"),
         )
+
+    def api_host(self) -> str | None:
+        """api_url, else the cloud default derived from url. Derived on use,
+        never saved, so it follows the url when that changes."""
+        return self.api_url or default_api_url(self.url)
 
     def to_dict(self) -> dict:
         d = asdict(self)

@@ -34,8 +34,8 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
-from .adt_client import (base_url, is_login_page, parse_adt_exception,
-                         parse_netscape_cookies)
+from .adt_client import (SYSTEM_INFO, SYSTEM_INFO_CT, base_url, is_login_page,
+                         parse_adt_exception, parse_netscape_cookies)
 from .paths import cookies_dir
 from .registry import System
 
@@ -44,12 +44,15 @@ EXEC = "exec"
 CONTROL = "control"
 
 DISCOVERY = "/sap/bc/adt/discovery"
-SYSTEM_INFO = "/sap/bc/adt/core/http/systeminformation"
-SYSTEM_INFO_CT = "application/vnd.sap.adt.core.http.systeminformation.v1+json"
 
 # Connect fast-fails so a dead host is obvious; read/write follow the caller's
 # timeout because a debuggee stopped at a breakpoint holds its request open.
 _CONNECT_TIMEOUT = 10.0
+
+
+# Text of the error an expired cookie session produces. The redirect to the
+# IdP means the request never reached SAP, so running it again is safe.
+EXPIRED = "session expired (redirected to the IdP login)"
 
 
 class DebugError(Exception):
@@ -236,10 +239,8 @@ class DebugSession:
         """Raise unless the response is a success. Names session expiry."""
         if resp.status_code in (301, 302, 303, 307, 308) or \
                 (resp.status_code == 200 and is_login_page(resp)):
-            raise DebugError(resp.status_code,
-                             "session expired (redirected to the IdP login) — "
-                             "run refresh_cookies_for and start over",
-                             self.system.name, action)
+            raise DebugError(resp.status_code, EXPIRED, self.system.name,
+                             action)
         if resp.status_code in (401, 403):
             raise DebugError(resp.status_code,
                              "not authorised — cookie expired, or this user "
@@ -355,6 +356,24 @@ class DebugSessionPool:
         used at shutdown, where minting a login would be absurd."""
         with self._guard:
             return self._sessions.get(key(name, channel))
+
+    def run(self, system: System, channel: str, fn):
+        """fn(session) on one channel. A cookie session that expired after the
+        channel was opened is dropped and fn runs once more on a fresh login.
+        fn may raise the DebugError or return it as text; both count."""
+        for attempt in (1, 2):
+            retry = system.auth == "cookie" and attempt == 1
+            try:
+                result = fn(self.session(system, channel))
+            except DebugError as e:
+                if not (retry and EXPIRED in e.message):
+                    raise
+            else:
+                if not (retry and isinstance(result, str)
+                        and EXPIRED in result):
+                    return result
+            self.invalidate(system.name, channel)
+        return result
 
     def invalidate(self, name: str, channel: str = DEBUG) -> None:
         with self._guard:
