@@ -26,7 +26,8 @@ def parse_objects(objects) -> "list[dict] | str":
     """Normalize to [{type, name, function_group}] or return an error text.
 
     An item is {"type": "DDLS", "name": "I_X"} (object_type also accepted,
-    function_group optional) or the string "DDLS I_X".
+    function_group optional) or the string "DDLS I_X" / "DDLS:I_X" (the
+    push_local form).
     """
     if not isinstance(objects, list) or not objects:
         return "Error: objects must be a non-empty list"
@@ -34,15 +35,17 @@ def parse_objects(objects) -> "list[dict] | str":
         return f"Error: at most {MAX_OBJECTS} objects per call, got {len(objects)}"
     out = []
     for i, o in enumerate(objects):
+        given = o
         if isinstance(o, str):
-            parts = o.split()
+            parts = o.replace(":", " ").split()
             o = {"type": parts[0], "name": parts[1]} if len(parts) == 2 else {}
         if not isinstance(o, dict):
             return f"Error: objects[{i}] must be {{type, name}}"
         ot = o.get("type") or o.get("object_type")
         name = o.get("name")
         if not ot or not name:
-            return f"Error: objects[{i}] needs type and name"
+            return (f"Error: objects[{i}] {given!r} needs type and name, "
+                    f"e.g. 'DDLS ZI_X' or 'DDLS:ZI_X'")
         ot = str(ot).upper()
         out.append({"type": OBJECT_TYPE_ALIASES.get(ot, ot),
                     "name": str(name), "function_group": o.get("function_group")})
@@ -98,9 +101,10 @@ def get_object_info_batch(adt, system, objects) -> str:
         root = object_root_path(it["type"], it["name"], it["function_group"])
         state = ("inactive" if adt.is_inactive(info, root, inactive)
                  else "active")
+        desc = f" — {info['description']}" if info["description"] else ""
         return (f"{label} package={info['package'] or '(none)'} {state} "
                 f"changed={local_time(info['changed_at'])[:16]} "
-                f"by {info['changed_by'] or '?'}")
+                f"by {info['changed_by'] or '?'}{desc}")
     return _join(_run(items, line))
 
 

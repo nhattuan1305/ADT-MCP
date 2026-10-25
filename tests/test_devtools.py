@@ -80,6 +80,7 @@ def test_parse_atc_worklist_takes_object_and_line():
            b'</atcworklist:worklist>')
     assert parse_atc_worklist(xml) == [
         {"object": "ZI_X", "type": "BDEF", "priority": "2", "line": "1",
+         "where": "ZI_X:1",
          "check": "SLIN", "message": 'Class "ZBP" does not exist.'}]
 
 

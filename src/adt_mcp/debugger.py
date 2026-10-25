@@ -467,8 +467,22 @@ def _no_session(resp) -> bool:
     return b"noSessionAttached" in (resp.content or b"")
 
 
-def step(session: DebugSession, step_type: str, target_uri: str = "") -> None:
-    """Take one step in the attached session.
+def reached_breakpoints(data: bytes) -> list[dict]:
+    """[{id, kind}] of the breakpoints/watchpoints a step response says it
+    stopped at (<reachedBreakpoints><breakpoint …/>)."""
+    root = _parse(data)
+    if root is None:
+        return []
+    return [{"id": a.get("id", ""), "kind": a.get("kind", "")}
+            for el in root.iter()
+            if _localname(el.tag).lower() == "reachedbreakpoints"
+            for bp in el for a in [_attrs(bp)]]
+
+
+def step(session: DebugSession, step_type: str,
+         target_uri: str = "") -> list[dict]:
+    """Take one step in the attached session; return the breakpoints it
+    reports having stopped at (often empty).
 
     Two dialects exist. The older ``/debugger?method=stepOver`` is tried first
     because it is what on-prem systems answer to; cloud discovery advertises
@@ -489,7 +503,7 @@ def step(session: DebugSession, step_type: str, target_uri: str = "") -> None:
     resp = session.post(BASE, stateful=True, params=params,
                         action=f"debug {kind}", check=False)
     if 200 <= resp.status_code < 300:
-        return
+        return reached_breakpoints(resp.content)
     # A missing debug session is a real answer, not a dialect mismatch — do not
     # burn a second call pretending otherwise.
     if not _no_session(resp) and resp.status_code in (400, 404, 405, 501):
@@ -499,6 +513,53 @@ def step(session: DebugSession, step_type: str, target_uri: str = "") -> None:
         resp = session.post(ACTIONS, stateful=True, params=alt,
                             action=f"debug {kind}", check=False)
     session.check(resp, f"debug {kind}")
+    return reached_breakpoints(resp.content)
+
+
+def watch_values(session: DebugSession) -> list[dict]:
+    """The watchpoints now, [] when there are none or SAP will not say."""
+    try:
+        return get_watchpoints(session)
+    except DebugError:
+        return []
+
+
+def watch_changes(before: list[dict], after: list[dict]) -> list[str]:
+    """'LV_TOTAL 6→10' for each watched variable whose value moved. SAP does
+    not say a watchpoint stopped the run; a changed value does."""
+    old = {w["id"]: w["current"] for w in before}
+    return [f"{w['variable']} {old[w['id']] or '-'}→{w['current'] or '-'}"
+            for w in after if w["id"] in old and w["current"] != old[w["id"]]]
+
+
+# Steps that run until something stops them; a value that changed during one
+# of them is why it stopped. After stepOver/stepInto it is just a change.
+_RUNNING_STEPS = ("stepContinue", "stepRunToLine", "stepReturn")
+
+
+def format_step(step_type: str, target_uri: str, reached: list[dict],
+                stack: list[dict], changes: list[str] | None = None) -> str:
+    """The new stop (top frame) and why it stopped there. The whole stack is
+    mostly SAP frames; debug_stack shows it."""
+    if not stack:
+        return "(empty call stack — the program may have ended)"
+    top = stack[0]
+    lines = [f"stopped at {top['include'] or top['program']}:{top['line']}"
+             + f"  {top['event_type']} {top['event']}".rstrip()]
+    if changes:
+        label = "reason: watchpoint" if step_type in _RUNNING_STEPS \
+            else "changed:"
+        lines.append(f"{label} {', '.join(changes)}")
+    elif reached:
+        lines.append("reason: " + ", ".join(
+            f"{r['kind'] or 'breakpoint'} {r['id']}".strip() for r in reached))
+    elif step_type == "stepRunToLine":
+        m = _START.search(target_uri or "")
+        if m and int(m.group(1)) != top["line"]:
+            lines.append(f"reason: stopped before target line {m.group(1)} "
+                         f"(a breakpoint or watchpoint was hit first)")
+    lines.append(f"({len(stack)} frames; debug_stack for all)")
+    return "\n".join(lines)
 
 
 def is_attached(session: DebugSession) -> bool:
@@ -610,8 +671,10 @@ def _token_path(path: str) -> str:
 def run_http(session: DebugSession, method: str, path: str, body: str = "",
              body_base64: str = "", content_type: str = "",
              accept: str = "*/*", headers: dict | None = None,
-             timeout: float | None = None) -> str:
-    """Send one request to the tenant; return status, content type and body.
+             timeout: float | None = None,
+             max_chars: int = HTTP_BODY_LIMIT) -> str:
+    """Send one request to the tenant; return status, content type and body
+    (cut at max_chars).
 
     For code only an HTTP request reaches: RAP behavior through the app's
     OData service, a job class through ZSRV_ADT_PLUGIN_EXEC_JOBCLASS. An error
@@ -658,9 +721,10 @@ def run_http(session: DebugSession, method: str, path: str, body: str = "",
     if ctype and not any(t in ctype for t in _TEXT_TYPES):
         return f"{head}\n({len(resp.content)} bytes of binary content)"
     text = resp.text
-    if len(text) > HTTP_BODY_LIMIT:
-        text = (f"{text[:HTTP_BODY_LIMIT]}\n… cut at {HTTP_BODY_LIMIT} of "
-                f"{len(text)} chars")
+    limit = max_chars if max_chars and max_chars > 0 else HTTP_BODY_LIMIT
+    if len(text) > limit:
+        text = (f"{text[:limit]}\n… cut at {limit} of {len(text)} chars "
+                f"(raise max_chars for more)")
     return f"{head}\n{text}"
 
 

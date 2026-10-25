@@ -23,7 +23,7 @@
      `clone_package(dry_run=False)`, `create_transport`,
      `publish_service_binding`;
    - chạy code: `run_class`, `run_http` khác GET;
-   - bật trace: `trace_start`, `sql_trace(on)`, `crosstrace_start`.
+   - bật trace: `trace_start`, `sql_trace(on)`.
 2. `run_http` **chỉ GET** khi chưa được cho phép. POST/PUT/PATCH/`Activate`
    đổi dữ liệu thật (tạo PO, gửi interface…).
 3. Sửa theo case thì dùng `push_local`, không `update_source` từng file: nó
@@ -40,8 +40,7 @@
 6. Debug giữ request thật đang chạy: listen vừa đủ, `debug_detach` sớm.
    `debug_break_on` bắt **mọi** request của user (kể cả Eclipse, Fiori, code
    SAP): listen ngắn, `debug_clear_breakpoints` ngay sau.
-7. Bật gì thì tắt nấy: `sql_trace(action="off")`, `crosstrace_stop`,
-   `debug_clear_breakpoints`.
+7. Bật gì thì tắt nấy: `sql_trace(action="off")`, `debug_clear_breakpoints`.
 8. Tool trả `WARNING: server code changed …` → nhắc người dùng restart server
    trước khi tin kết quả.
 9. Phiên SAP hết hạn được server tự đăng nhập lại và gọi lại tool, không cần
@@ -75,7 +74,6 @@
 | Exception từ đâu ra | `debug_break_on(exception=…)` | |
 | Biến bị đổi giá trị ở đâu | breakpoint → `debug_watchpoint(variable=…)` → `debug_step("stepContinue")` | |
 | Chậm vì đâu | `trace_start` → chạy → `trace_list` → `trace_analyze`; SQL: `sql_trace` | ST05 xem trong app Fiori (link trong reply) |
-| RAP/OData chạy qua đâu, không giữ request | `crosstrace_start` → chạy → `crosstrace_read` → `crosstrace_stop` | Trên VNEXT record có thể rỗng |
 | Tham số của job class | `get_job_catalog(class)` → `run_http` GET job service | |
 | Code đã đúng chưa | `syntax_check(source=…)` trước khi ghi → `run_unit_tests` → `run_atc` trước transport | |
 
@@ -128,10 +126,7 @@
 - `trace_list` — các trace đã ghi.
 - `trace_analyze` — chỗ tốn thời gian và truy cập DB của một trace.
 - `sql_trace` — `status` chỉ đọc; `on` **[hỏi]** / `off`. Bản ghi xem trong app Fiori (link trong reply).
-- `crosstrace_start` **[hỏi]** — cross trace RAP/SADL/Gateway, không giữ request.
-- `crosstrace_read` — activation, trace, record.
-- `crosstrace_stop` — xoá activation sau khi xong.
-- `list_dumps` — dump ST22 mới nhất, kèm uri.
+- `list_dumps` — dump ST22 mới nhất, kèm id ngắn cho `get_dump`.
 - `get_dump` — nội dung dump: lỗi, đoạn source, call stack.
 - `list_feeds` — các feed giám sát có trên system, kèm alias.
 - `read_feed` — đọc feed: `gateway_log` (lỗi OData), `dumps`, `system_messages`, `atc`…

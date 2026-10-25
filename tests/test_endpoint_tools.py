@@ -364,7 +364,7 @@ def test_publish_v4_binding_calls_odatav4_publishjobs():
     out, posts = _publish(_binding(), _severity("OK", "Published"))
     assert out.startswith("OK: published ZUI_X_O4 0001 (odatav4")
     assert posts == ["https://h.example/sap/bc/adt/businessservices/odatav4/"
-                     "publishjobs?servicename=ZUI_X_O4&serviceversion=0001"]
+                     "publishjobs?servicename=ZUI_X_O4&serviceversion=0001&sap-language=EN"]
 
 
 def test_publish_already_published_binding_does_nothing():
@@ -401,7 +401,7 @@ def test_unpublish_calls_unpublishjobs_and_skips_unpublished_binding():
                                                    unpublish=True)
     assert out.startswith("OK: unpublished ZUI_X_O4 0001 (odatav4")
     assert posts == ["https://h.example/sap/bc/adt/businessservices/odatav4/"
-                     "unpublishjobs?servicename=ZUI_X_O4&serviceversion=0001"]
+                     "unpublishjobs?servicename=ZUI_X_O4&serviceversion=0001&sap-language=EN"]
     out = _client(lambda r: handler(r, "false")).publish_service_binding(
         _system(), "ZUI_X_O4", unpublish=True)
     assert out == "OK: SRVB ZUI_X_O4 is already unpublished"

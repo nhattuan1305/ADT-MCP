@@ -69,15 +69,19 @@ def format_connections(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def with_result(tool: str, obj: str, res: str) -> str:
+def with_result(tool: str, obj: str, res: str, ok_status: str = "") -> str:
     """res plus a last line RESULT_JSON {tool, object, ok, status}, so a
     caller reads the outcome from JSON instead of guessing from the text.
-    status: activated | activated_with_warnings | saved_not_activated | error.
+    status: activated | activated_with_warnings | saved_not_activated |
+    created (create_object without source: nothing activated) | error.
+    ok_status replaces the status read from the text when res is not an error.
     The text itself is unchanged and still starts with "Error:" on failure."""
     failed = res.startswith("Error:")
     if failed:
         status = "saved_not_activated" if "source saved" in res else "error"
-    elif res.startswith("OK with"):
+    elif ok_status:
+        status = ok_status
+    elif "warning(s)" in res.split("\n", 1)[0]:
         status = "activated_with_warnings"
     elif "(not activated)" in res:
         status = "saved_not_activated"
@@ -86,6 +90,19 @@ def with_result(tool: str, obj: str, res: str) -> str:
     payload = {"tool": tool, "object": obj, "ok": not failed,
                "status": status}
     return f"{res}\nRESULT_JSON {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
+
+
+def files_off(instead: str, *given) -> str | None:
+    """The refusal for a file parameter on a server started with
+    ADT_MCP_FILES=off. Such a server runs on another machine: a path names its
+    own disk, never the caller's, so writing there is wrong and unsafe."""
+    if not any(given) or os.environ.get(
+            "ADT_MCP_FILES", "on").strip().lower() != "off":
+        return None
+    return ("Error: this ADT-MCP runs on another machine (ADT_MCP_FILES=off): "
+            "a file path would be on its disk, not yours, so file parameters "
+            f"are refused. Instead: {instead}. For file workflows run adt-mcp "
+            "on your own machine.")
 
 
 def resolve_and_get(registry: SystemRegistry, adt: ADTClient,
@@ -216,6 +233,12 @@ CORE_TOOLS = {
     "clone_package", "push_local",
 }
 
+# Defined but not offered. Cross trace: on VNEXT (2026-10-25) the OData V4
+# request was caught with the right components at level 2, yet SAP recorded
+# 0 records, so every call was a wasted turn. Re-enable once a level that
+# records is found.
+HIDDEN_TOOLS = {"crosstrace_start", "crosstrace_read", "crosstrace_stop"}
+
 
 def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     # Tools do not depend on MCP transport state. Stateless mode lets clients
@@ -235,7 +258,8 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     def tool(name: str):
         def deco(fn):
-            if enabled is not None and name not in enabled:
+            if (enabled is not None and name not in enabled) \
+                    or name in HIDDEN_TOOLS:
                 return fn
             target = fn
             # Sync tools that take a system go through the keeper, so an
@@ -260,10 +284,25 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         """Test connectivity of all configured SAP systems (like the web Test).
 
         Probes each system's ADT discovery endpoint and reports whether it is
-        connected and which user the connection authenticates as.
+        connected and which user the connection authenticates as. An expired
+        session with stored credentials is logged in again first, as every
+        other tool does, so ❌ means it really cannot connect.
         """
-        return (format_connections(adt.check_connections(registry.list()))
-                + stale_note(started, _SRC))
+        rows = adt.check_connections(registry.list())
+        for r in rows:
+            if r["connected"] or not r["status"].startswith(
+                    ("Error: session expired", "Error: auth failed")):
+                continue
+            s = registry.get(r["name"])
+            if not keeper.can_refresh(s):
+                continue
+            refreshed = keeper.refresh(s)
+            if refreshed.startswith("OK"):
+                r["status"] = adt.test_connection(s)
+                r["connected"] = r["status"] == "OK"
+            else:
+                r["status"] += f" (auto refresh failed: {refreshed})"
+        return format_connections(rows) + stale_note(started, _SRC)
 
     @tool("get_source")
     def get_source(system: str, object_type: str | None = None,
@@ -291,6 +330,11 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         with to_dir=<absolute folder> (max 50): one file per object in that
         folder, the reply is the file list + outline per object.
         """
+        off = files_off("call without to_file/to_dir to get the source inline "
+                        "(start_line/end_line for a part, full=true for all), "
+                        "then write it with your own tools", to_file, to_dir)
+        if off:
+            return off
         if objects or to_dir:
             if not objects or not to_dir:
                 return "Error: objects and to_dir must be given together"
@@ -380,7 +424,9 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                      max_results: int = 300) -> str:
         """List objects and subpackages inside an ABAP package.
 
-        Returns one object per line: TYPE NAME — description [uri].
+        Returns one object per line: TYPE NAME [uri]. No descriptions: SAP's
+        package listing gives wrong ones; get_object_info(objects=[...])
+        has the real ones (50 per call).
         Set recursive=true to descend into subpackages. At most max_results
         lines (default 300) are returned; the reply says how many more exist.
         An unknown package is an error; an empty one says it is empty.
@@ -406,8 +452,18 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         sys, err = _resolve(system)
         if err:
             return err
-        return _fmt_objects(adt.search_objects(sys, query, max_results,
-                                               object_type, user, released))
+        found = adt.search_objects(sys, query, max_results, object_type, user,
+                                   released)
+        if isinstance(found, list):
+            # Every CDS view also comes back as its STOB (structured object).
+            views = {o["name"].upper() for o in found
+                     if o["type"].upper().startswith("DDLS")}
+            found = [o for o in found if not (
+                o["type"].upper().startswith("STOB")
+                and o["name"].upper() in views)]
+            exact = query.strip("*").upper()
+            found.sort(key=lambda o: o["name"].upper() != exact)
+        return _fmt_objects(found)
 
     @tool("get_source_by_uri")
     def get_source_by_uri(system: str, uri: str) -> str:
@@ -549,6 +605,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         res = adt.find_references(sys, object_uri, line, column)
         if isinstance(res, str):
             return res
+
+        def bare(uri: str) -> str:
+            return uri.split("#", 1)[0].lower().rstrip("/").removesuffix(
+                "/source/main")
+        # SAP returns the package tree and the object itself as nodes too. A
+        # symbol (line/column) can be used inside its own object: keep it then.
+        res = [r for r in res if not r["type"].upper().startswith("DEVC")
+               and not (line <= 0 and bare(r["uri"]) == bare(object_uri))]
         if not res:
             return "(no references found)"
         ids = [r["identifier"] for r in res if r.get("identifier")]
@@ -701,6 +765,13 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         source of each query (do not write it yourself); a query may set its
         own "privileged". Use false to test authorizations.
         """
+        off = files_off(
+            "pass queries inline without out, and return_rows to get the rows "
+            "in the reply", file, out_dir,
+            any(isinstance(q, dict) and q.get("out") for q in queries or []))
+        if off:
+            return off
+
         def work():
             sys, err = _resolve(system)
             if err:
@@ -720,6 +791,13 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         sys, err = _resolve(system)
         if err:
             return err
+        if process_type.lower() == "http" and sys.allow_debug:
+            # Log run_http's channel in first, or the trace records that login.
+            # Thread: Playwright cannot start on the event loop's thread.
+            t = threading.Thread(target=debug_manager.warm_exec, args=(sys,),
+                                 daemon=True)
+            t.start()
+            t.join()
         return adt.trace_start(sys, process_type=process_type,
                                max_executions=max_executions,
                                expires_minutes=expires_minutes, title=title)
@@ -800,7 +878,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("list_dumps")
     def list_dumps(system: str, from_date: str = "", to_date: str = "",
                    max_dumps: int = 50) -> str:
-        """List recent ABAP runtime dumps (ST22), newest first, with each dump's uri for get_dump. Optional from_date/to_date filter as 'yyyyMMddHHmmss' (e.g. '20260601000000')."""
+        """List recent ABAP runtime dumps (ST22), newest first, with each dump's id for get_dump. Optional from_date/to_date filter as 'yyyyMMddHHmmss' (e.g. '20260601000000')."""
         sys, err = _resolve(system)
         if err:
             return err
@@ -809,7 +887,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("get_dump")
     def get_dump(system: str, dump_uri: str) -> str:
-        """Fetch one runtime dump (uri from list_dumps) as readable text — error analysis, source extract and call stack — for analyzing why ABAP/RAP/OData failed."""
+        """Fetch one runtime dump (dump_uri = id or uri from list_dumps) as readable text — error analysis, source extract and call stack — for analyzing why ABAP/RAP/OData failed."""
         sys, err = _resolve(system)
         if err:
             return err
@@ -825,13 +903,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("read_feed")
     def read_feed(system: str, feed: str, from_date: str = "", to_date: str = "",
-                  user: str = "", object: str = "", max: int = 50) -> str:
-        """Read one ABAP feed newest-first. feed = alias (gateway_log/system_messages/dumps/event_log/uri_errors/atc/contract_violations) or a title substring. Optional filters: from_date/to_date ('yyyy-mm-dd'), user, object substring. For full ST22 dump bodies use list_dumps/get_dump."""
+                  user: str = "", object: str = "", max: int = 50,
+                  entry: int = 0) -> str:
+        """Read one ABAP feed newest-first; entry=N returns the N-th listed entry in full. feed = alias (gateway_log/system_messages/dumps/event_log/uri_errors/atc/contract_violations) or a title substring. Optional filters: from_date/to_date ('yyyy-mm-dd'), user, object substring. For full ST22 dump bodies use list_dumps/get_dump."""
         sys, err = _resolve(system)
         if err:
             return err
         return adt.read_feed(sys, feed, from_date or None, to_date or None,
-                             user or None, object or None, max)
+                             user or None, object or None, max, entry)
 
     @tool("list_transports")
     def list_transports(system: str) -> str:
@@ -985,9 +1064,12 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         sys, err = _resolve(system)
         if err:
             return err
-        return adt.create_object(sys, object_type, name, package, description,
-                                 source, transport, service_definition,
-                                 binding_version)
+        res = adt.create_object(sys, object_type, name, package, description,
+                                source, transport, service_definition,
+                                binding_version)
+        return with_result("create_object",
+                           f"{object_type.upper()} {name.upper()}", res,
+                           "" if source else "created")
 
     @tool("push_local")
     async def push_local(system: str, dir: str, mode: str,
@@ -1025,6 +1107,12 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         Pass exactly one of phase or objects ["TYPE:NAME"] for the other
         modes. Never prints source; last line is RESULT_JSON.
         """
+        off = files_off("create_object / update_source / update_class_include "
+                        "(activate=false) per object, syntax_check(source=…), "
+                        "then activate", True)
+        if off:
+            return off
+
         def work():
             sys, err = _resolve(system)
             if err:
@@ -1336,8 +1424,16 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             missing = debug_manager.require_attached(sys)
             if missing:
                 return missing
-            return dbg.format_variables(debug_manager.run_attached(
-                sys, lambda s: dbg.get_variables(s, names)))
+            rows = debug_manager.run_attached(
+                sys, lambda s: dbg.get_variables(s, names))
+            got = {r["name"].upper() for r in rows}
+            lost = [n.strip() for n in names
+                    if n.strip() and n.strip().upper() not in got]
+            text = dbg.format_variables(rows) if rows else ""
+            if lost:
+                text += (("\n" if text else "") + "not found (not in scope "
+                         f"at this line?): {', '.join(lost)}")
+            return text or dbg.format_variables(rows)
         return await _in_thread(work)
 
     @tool("debug_watchpoint")
@@ -1362,7 +1458,8 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     async def debug_step(system: str, step_type: str = "stepOver",
                          target_uri: str = "") -> str:
         """Step once: stepInto/stepOver/stepReturn/stepContinue/stepRunToLine/
-        stepJumpToLine. Returns the new call stack."""
+        stepJumpToLine. Returns where it stopped (top frame) and why, when
+        SAP says or it is not the target line; debug_stack for all frames."""
         def work():
             sys, err = _debug_system(system)
             if err:
@@ -1372,9 +1469,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                 return missing
 
             def run(session):
-                dbg.step(session, step_type, target_uri)
-                return dbg.get_stack(session)
-            return dbg.format_stack(debug_manager.run_attached(sys, run))
+                before = dbg.watch_values(session)
+                reached = dbg.step(session, step_type, target_uri)
+                stack = dbg.get_stack(session)
+                changes = (dbg.watch_changes(before, dbg.watch_values(session))
+                           if before else [])
+                return dbg.format_step(step_type, target_uri, reached, stack,
+                                       changes)
+            return debug_manager.run_attached(sys, run)
         return await _in_thread(work)
 
     @tool("run_class")
@@ -1403,7 +1505,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                        body_base64: str = "", content_type: str = "",
                        accept: str = "*/*",
                        headers: dict[str, str] | None = None,
-                       api: bool = False) -> str:
+                       api: bool = False, max_chars: int = 20000) -> str:
         """Send one HTTP request to the tenant, in the background like
         run_class: for code only an HTTP request reaches. Needs allow_debug.
         Anything but GET changes real data.
@@ -1430,7 +1532,8 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
           body to run execute().
         body_base64 sends binary, e.g. an XLSX PUT to …/Attachment.
 
-        Returns "HTTP <status> <type>" and the body, also on errors. If the
+        Returns "HTTP <status> <type>" and the body (cut at max_chars, e.g.
+        60000 for a whole $metadata), also on errors. If the
         request stops at a breakpoint this reports 'caught' — call
         debug_attach next.
         """
@@ -1453,13 +1556,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                 try:
                     return dbg.run_http(session, method, path, body,
                                         body_base64, content_type, accept,
-                                        headers, timeout=limit)
+                                        headers, timeout=limit,
+                                        max_chars=max_chars)
                 finally:
                     session.close()
             outcome = debug_manager.run_and_wait(
                 sys, lambda s: _guarded(lambda: dbg.run_http(
                     s, method, path, body, body_base64, content_type, accept,
-                    headers, timeout=limit)))
+                    headers, timeout=limit, max_chars=max_chars)))
             return dbg.format_run(f"{method.upper()} {path[:80]}", outcome,
                                   sys.name)
         return await _in_thread(work)

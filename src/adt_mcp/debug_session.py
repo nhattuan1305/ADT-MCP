@@ -284,6 +284,21 @@ class DebugManager:
             return float(getattr(system, "debug_timeout", 600) or 600)
         return 60.0
 
+    def warm_exec(self, system: System) -> None:
+        """Log the exec channel in now if it needs it. A profiler trace armed
+        before a run_http on a cold channel records the Fiori login
+        (/UI2/CL_FIORI3_LOGIN) instead of the request. Never blocks on a run
+        in flight; a failed login is left for the run itself to report."""
+        lock = self._pool.lock(system, EXEC)
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            self._pool.run(system, EXEC, lambda s: s.system_info() or EXPIRED)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            lock.release()
+
     def run_and_wait(self, system: System, fn) -> dict:
         """Run fn(session) in the BACKGROUND on the exec channel, then wait.
 

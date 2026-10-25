@@ -52,6 +52,18 @@ def base_url(url: str) -> str:
     p = urlsplit(url if "//" in url else "https://" + url)
     return f"{p.scheme}://{p.netloc}"
 
+
+_HAS_LANGUAGE = re.compile(r"[?&]sap-language=", re.IGNORECASE)
+
+
+def with_language(url: str, system: System) -> str:
+    """url plus sap-language=system.language unless it has one. Without it SAP
+    answers in the session's logon language, which depends on how that
+    session logged in (a headless login takes the user's default, e.g. JA)."""
+    if not system.language or _HAS_LANGUAGE.search(url):
+        return url
+    return f"{url}{'&' if '?' in url else '?'}sap-language={system.language}"
+
 OBJECT_PATHS = {
     "CLAS": "/sap/bc/adt/oo/classes/{name}/source/main",
     "INTF": "/sap/bc/adt/oo/interfaces/{name}/source/main",
@@ -129,6 +141,8 @@ def object_root_path(object_type: str, name: str,
                 f"/fmodules/{name.upper()}")
     if ot == "SRVB":
         return f"/sap/bc/adt/businessservices/bindings/{name.upper()}"
+    if ot == "MSAG":
+        return f"/sap/bc/adt/messageclass/{name.lower()}"
     if ot not in OBJECT_PATHS:
         raise ValueError(f"invalid object_type {object_type!r}")
     return OBJECT_PATHS[ot].format(
@@ -762,11 +776,14 @@ def parse_nodestructure(data: bytes) -> list[dict]:
         # objects (seen on S/4HANA Cloud); it is not an object.
         if not name or not obj_type:
             continue
+        # DESCRIPTION is not read: on VNEXT (2026-10-25) it was empty for most
+        # nodes and another node's text for the rest (DDLS ZC_MCP_WT_02 came
+        # with "ZRSWSOURCET", the TTYP listed before it). Real descriptions:
+        # get_object_info / object_info.
         out.append({
             "type": obj_type,
             "name": name,
             "uri": fields.get("OBJECT_URI", ""),
-            "description": fields.get("DESCRIPTION", ""),
         })
     return out
 
@@ -979,6 +996,28 @@ def strip_abap_comments(source: str) -> str:
         if code.strip():
             out.append(code)
     return "\n".join(out)
+
+
+_DEF_START = re.compile(r"^CLASS\s+([\w/]+)\s+DEFINITION\b", re.IGNORECASE)
+_FOR_TESTING = re.compile(r"\bFOR\s+TESTING\b", re.IGNORECASE)
+
+
+def unit_test_methods(source: str) -> list[tuple[str, str]]:
+    """(local class, method) for each method declared FOR TESTING in a
+    testclasses include. Helpers and fixtures are not test methods."""
+    out, cls = [], None
+    for stmt in strip_abap_comments(source).split("."):
+        stmt = " ".join(stmt.split())
+        m = _DEF_START.match(stmt)
+        if m:
+            cls = None if _CLASS_NO_BODY.search(stmt) else m.group(1)
+        elif re.match(r"(ENDCLASS|CLASS\s)", stmt, re.IGNORECASE):
+            cls = None
+        elif cls and re.match(r"METHODS\b", stmt, re.IGNORECASE):
+            for part in stmt[len("METHODS"):].lstrip(" :").split(","):
+                if _FOR_TESTING.search(part) and part.split():
+                    out.append((cls, part.split()[0]))
+    return out
 
 
 _PUBLIC_SECTION = re.compile(r"^\s*PUBLIC\s+SECTION\s*\.", re.IGNORECASE)
@@ -1483,17 +1522,89 @@ def parse_dumps_feed(data: bytes) -> list[dict]:
     return out
 
 
+def dump_id(uri: str) -> str:
+    """Short id of a dump uri: its last segment with the %20 padding folded,
+    e.g. '20261025093012host_SID_00~CB9980000020~1'. get_dump takes either."""
+    last = uri.split("#", 1)[0].split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+    return "~".join(unquote(last).split())
+
+
+_SOURCE_TABLE = re.compile(r'(?is)<table id="sourcetable".*?</table>')
+
+
+def _strip_tags(fragment: str) -> str:
+    return html.unescape(re.sub(r"(?s)<[^>]+>", "", fragment)).replace(
+        "\xa0", " ")
+
+
+def source_extract(table: str) -> str:
+    """'2180>> code' lines from the source extract of a dump or gateway error.
+
+    SAP puts the line numbers in one column and the source lines in another,
+    and shows the line where it stopped as >, >> or >>>> instead of its
+    number; that line is numbered after its neighbour (the link's number can
+    count from elsewhere). Markup is sloppy (unclosed quotes and tags), so
+    this splits on the class names instead of parsing XML.
+    """
+    nums_html, _, code_html = table.partition("</td>")
+    texts = [re.sub(r"(?s)<[^>]+>", "", p.split(">", 1)[-1]).strip()
+             for p in re.split(r'(?i)<span class="linenumber', nums_html)[1:]]
+    nums = []
+    for i, text in enumerate(texts):
+        mark = bool(text) and set(text) == {">"}
+        if mark:
+            if i and texts[i - 1].isdigit():
+                text = str(int(texts[i - 1]) + 1)
+            elif i + 1 < len(texts) and texts[i + 1].isdigit():
+                text = str(int(texts[i + 1]) - 1)
+            else:
+                text = ""
+        nums.append((text, mark))
+    code = [_strip_tags(p).rstrip() for p in re.split(
+        r'(?i)<div[^>]*class="sourceline[^"]*"[^>]*>', code_html)[1:]]
+    indent = min((len(c) - len(c.lstrip()) for c in code if c.strip()),
+                 default=0)
+    width = max((len(n) for n, _ in nums), default=0)
+    return "\n".join(
+        f"{n:>{width}}{'>>' if mark else '  '} {c[indent:]}".rstrip()
+        for (n, mark), c in zip(nums, code))
+
+
+def _bare_link(m: re.Match) -> str:
+    # <a href="U">U</a> -> U, with spaces escaped: SAP writes gateway log
+    # links as .../errorlog/Frontend Error/FA16...
+    href, label = m.group(1), _strip_tags(m.group(2)).strip()
+    return href.replace(" ", "%20") if label == href else m.group(0)
+
+
 def html_to_text(html: str) -> str:
-    """Flatten an ADT dump HTML page to readable plain text for analysis."""
+    """Flatten an ADT dump / feed HTML page to readable plain text."""
     if not html:
         return ""
     import html as _html
     text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", html)
+    # First, while its (unclosed) link still says which line it stopped at.
+    extracts: list[str] = []
+
+    def keep(m: re.Match) -> str:
+        extracts.append(source_extract(m.group(0)))
+        return f"\n\x00{len(extracts) - 1}\x00\n"
+    text = _SOURCE_TABLE.sub(keep, text)
+    # Navigation only: the in-page table of contents and the SAP GUI link.
+    text = re.sub(r'(?is)<h\d[^>]*id="OVERVIEW"[^>]*>.*?</h\d>', "", text)
+    text = re.sub(r'(?is)<a\s[^>]*(href="#|class="showInRuntimeViewerLink")'
+                  r'[^>]*>.*?</a>(\s*<br\s*/?>)?', "", text)
+    text = re.sub(r'(?is)<a\s[^>]*href="([^"]*)"[^>]*>(.*?)</a>', _bare_link,
+                  text)
+    text = re.sub(r"(?i)<wbr\s*/?>", "", text)          # soft break in URLs
     text = re.sub(r"(?i)<br\s*/?>", "\n", text)
     text = re.sub(r"(?i)</(td|th)\s*>", "\t", text)   # keep table cells apart
-    text = re.sub(r"(?i)</(p|div|tr|h[1-6]|li|table)\s*>", "\n", text)
+    # A heading right after inline text would otherwise run into it.
+    text = re.sub(r"(?i)<(h[1-6]|table|pre)\b", r"\n<\1", text)
+    text = re.sub(r"(?i)</(p|div|tr|h[1-6]|li|table|pre)\s*>", "\n", text)
     text = re.sub(r"(?s)<[^>]+>", "", text)
     text = _html.unescape(text).replace("\xa0", " ")
+    text = re.sub(r"\x00(\d+)\x00", lambda m: extracts[int(m.group(1))], text)
     lines, blank = [], False
     for ln in text.splitlines():
         ln = ln.rstrip()
@@ -1586,6 +1697,10 @@ def parse_bdef_dependencies(source: str) -> dict:
             cls_seen.add(n.upper())
             classes.append(n)
     return {"entities": entities, "classes": classes}
+
+
+_BEHAVIOR_OF = re.compile(r"\bfor\s+behavior\s+of\s+([A-Za-z_/][\w/]*)",
+                          re.IGNORECASE)
 
 
 def parse_class_dependencies(source: str) -> dict:
@@ -1746,9 +1861,14 @@ def parse_atc_worklist(data: bytes) -> list[dict]:
                 continue
             fa = {_localname(k): v for k, v in f.attrib.items()}
             m = re.search(r"#start=(\d+)", fa.get("location", ""))
+            loc = fa.get("location", "")
+            line = m.group(1) if m else ""
             out.append({"object": oa.get("name", ""), "type": oa.get("type", ""),
                         "priority": fa.get("priority", ""),
-                        "line": m.group(1) if m else "",
+                        "line": line,
+                        # ZCL_A[testclasses]:7 when the finding is in an include
+                        "where": (snippet_label(loc) if "/sap/bc/adt/" in loc
+                                  else f"{oa.get('name', '')}:{line}"),
                         "check": fa.get("checkTitle", ""),
                         "message": fa.get("messageTitle", "")})
     return out
@@ -1909,7 +2029,7 @@ class ADTClient:
         if ot not in OBJECT_PATHS:
             raise ValueError(
                 f"invalid object_type {object_type!r}; "
-                f"valid: {', '.join(OBJECT_PATHS)}")
+                f"valid: {', '.join(OBJECT_PATHS)}, MSAG")
         if ot == "FUGR" and not function_group:
             raise ValueError("FUGR requires function_group")
         path = OBJECT_PATHS[ot].format(
@@ -1951,6 +2071,7 @@ class ADTClient:
         kwargs = self._auth_kwargs(system)
         headers = kwargs.pop("headers", {})
         headers["Accept"] = accept
+        url = with_language(url, system)
         resp = self._client.get(url, headers=headers, **kwargs)
         if resp.status_code in (400, 404) and self._drop_stale_context(system):
             resp = self._client.get(url, headers=headers, **kwargs)
@@ -2032,7 +2153,8 @@ class ADTClient:
             kwargs["content"] = body
         if timeout is not None:
             kwargs["timeout"] = timeout
-        return self._client.request(method, url, headers=headers, **kwargs)
+        return self._client.request(method, with_language(url, system),
+                                    headers=headers, **kwargs)
 
     def _post(self, system: System, url: str, accept: str,
               body: bytes | None = None, content_type: str | None = None,
@@ -2086,7 +2208,8 @@ class ADTClient:
             if is_login_page(resp):
                 return (f"Error: session expired for system {system.name!r} "
                         f"(got SAML login page) — refresh cookies and retry")
-            return resp.text
+            # Some sources (SAP classes, new DDLS) come with CRLF.
+            return resp.text.replace("\r\n", "\n")
         if resp.status_code == 401:
             return (f"Error: auth failed (HTTP 401) — "
                     f"cookie expired or wrong credentials for "
@@ -2636,7 +2759,11 @@ class ADTClient:
                        include: str | None = None) -> str:
         """Diff a revision against the current source or another revision.
         include (CLAS): compare that class include; the version_uri must
-        then be one from get_revisions(..., include=...)."""
+        then be one from get_revisions(..., include=...); left out, it is
+        read from the version_uri (…/includes/testclasses/versions/…)."""
+        if not include:
+            m = re.search(r"/includes/(\w+)/versions/", version_uri or "")
+            include = m.group(1) if m else None
         src1 = self.get_revision_source(system, version_uri)
         if src1.startswith("Error:"):
             return src1
@@ -2873,8 +3000,13 @@ class ADTClient:
                     f"{name.upper()}) — {checked}")
 
         def fmt(m: dict) -> str:
-            loc = f":{m['line']}" if m["line"] else ""
-            return f"{m['type']}{loc}: {m['text']}"
+            # ZCL_X[testclasses]:19, not just 19: a CLAS check also reports
+            # the stored includes, whose lines are not the source passed in.
+            if not m["line"]:
+                return f"{m['type']}: {m['text']}"
+            loc = (snippet_label(m["uri"]) if "#" in m["uri"]
+                   else f"{name.upper()}:{m['line']}")
+            return f"{m['type']} {loc}: {m['text']}"
 
         lines = [f"{len(errors)} error(s), {len(warnings)} warning(s) "
                  f"in {object_type.upper()} {name.upper()} — {checked}:"]
@@ -3135,7 +3267,7 @@ class ADTClient:
             return (f"Error: session expired for system {system.name!r} "
                     f"— refresh cookies and retry")
         # Empty body => server returned nothing to change; keep the original.
-        return resp.text if resp.text else source
+        return resp.text.replace("\r\n", "\n") if resp.text else source
 
     # --- ABAP Unit test run ---
 
@@ -3182,17 +3314,31 @@ class ADTClient:
                     f"{class_name.upper()}; local classes: {names}")
         if not methods:
             return [f"{root}#testclass={b['name'].upper()}" for b in found]
-        refs = [f"{root}#testclass={b['name'].upper()};testmethod={m.upper()}"
-                for b in found for m, _, _ in b["methods"]
-                if m.lower() not in self.AUNIT_FIXTURES
-                and any(fnmatch.fnmatch(m.lower(), p.lower()) for p in methods)]
+        tests = self._test_methods(src, found)
+        refs = [f"{root}#testclass={c.upper()};testmethod={m.upper()}"
+                for c, m in tests
+                if any(fnmatch.fnmatch(m.lower(), p.lower()) for p in methods)]
         if not refs:
-            have = ", ".join(f"{b['name']}->{m}" for b in found
-                             for m, _, _ in b["methods"]
-                             if m.lower() not in self.AUNIT_FIXTURES)
+            have = ", ".join(f"{c}->{m}" for c, m in tests)
             return (f"Error: no test method matches {method!r}; "
-                    f"methods: {have or '(none)'}")
+                    f"test methods: {have or '(none)'}")
         return refs
+
+    def _test_methods(self, src: str,
+                      impls: list[dict] | None = None) -> list[tuple[str, str]]:
+        """(class, method) of the FOR TESTING methods of the given local
+        classes (all when impls is None). If no declaration can be read, every
+        implemented method but the fixtures counts, as before."""
+        if impls is None:
+            impls = [b for b in outline_source(src)
+                     if b["kind"] == "IMPLEMENTATION"]
+        names = {b["name"].lower() for b in impls}
+        declared = [(c, m) for c, m in unit_test_methods(src)
+                    if c.lower() in names]
+        if declared:
+            return declared
+        return [(b["name"], m) for b in impls for m, _, _ in b["methods"]
+                if m.lower() not in self.AUNIT_FIXTURES]
 
     def run_unit_tests(self, system: System, object_type: str,
                        name: str, test_class: str | None = None,
@@ -3266,10 +3412,7 @@ class ADTClient:
                 return msg
             src = self.get_class_include(system, name, "testclasses")
             have = "" if src.startswith("Error:") else ", ".join(
-                f"{b['name']}->{m}"
-                for b in outline_source(src) if b["kind"] == "IMPLEMENTATION"
-                for m, _, _ in b["methods"]
-                if m.lower() not in self.AUNIT_FIXTURES)
+                f"{c}->{m}" for c, m in self._test_methods(src))
             return (f"{msg} for test_class={test_class or '*'} "
                     f"method={method or '*'}; test methods: {have or '(none)'}")
 
@@ -3362,7 +3505,7 @@ class ADTClient:
                           run.text)
         head = (f"ATC {variant}: {len(found)} finding(s)"
                 + (f" (priority 1,2,3 = {stats.group(1)})" if stats else ""))
-        lines = [head] + [f"P{f['priority']} {f['type']} {f['object']}:{f['line']}"
+        lines = [head] + [f"P{f['priority']} {f['type']} {f['where']}"
                           f"  {f['check']}: {f['message']}"
                           for f in found[:max_findings]]
         if len(found) > max_findings:
@@ -3484,7 +3627,13 @@ class ADTClient:
                    ).strftime("%Y-%m-%dT%H:%M:%SZ")
         pt = f"{self.TRACES_BASE}/processtypes/{process_type.lower()}"
         ot = f"{self.TRACES_BASE}/objecttypes/{object_type.lower()}"
-        qs = (f"?server=*&description={quote(title)}"
+        # Without a user the request takes anyone's next runs: the Fiori
+        # login (HTM_LOGIN) and bare ICF requests used them up before the
+        # OData call came.
+        user = self.abap_user(system)
+        who = (f"&traceUser={quote(user)}&traceClient={system.client}"
+               if user else "")
+        qs = (f"?server=*&description={quote(title)}{who}"
               f"&processType={quote(pt, safe='')}"
               f"&objectType={quote(ot, safe='')}"
               f"&expires={quote(expires, safe='')}"
@@ -3499,6 +3648,7 @@ class ADTClient:
             return (f"Error: trace request failed (HTTP {rr.status_code}): "
                     f"{self._err_text(rr)}")
         return (f"OK: trace armed (process={process_type}, "
+                f"user={user or 'any'}, "
                 f"max_executions={max_executions}, expires in "
                 f"{expires_minutes}min). Run the workload now, then call "
                 f"trace_list and trace_analyze.")
@@ -3819,7 +3969,7 @@ class ADTClient:
         """List recent ABAP runtime dumps (ST22), newest first.
 
         from_date/to_date filter the feed; pass timestamps as 'yyyyMMddHHmmss'
-        (e.g. '20260601000000'). Each line shows the dump uri for get_dump.
+        (e.g. '20260601000000'). Each line shows the dump id for get_dump.
         """
         dumps = self._fetch_dumps_feed(system, from_date, to_date)
         if isinstance(dumps, str):
@@ -3834,23 +3984,23 @@ class ADTClient:
             tag = f"  [{err}]" if err else ""
             lines.append(
                 f"  {d['date']}  {d['author'] or '?':<12}{tag}  "
-                f"{d['title']}\n      {d['uri']}")
+                f"{d['title']}\n      id: {dump_id(d['uri'])}")
         return "\n".join(lines)
 
     def get_dump(self, system: System, dump_uri: str) -> str:
-        """Return one runtime dump (uri from list_dumps) as readable text.
+        """Return one runtime dump (id or uri from list_dumps) as readable text.
 
         The dump body is embedded in the feed entry's summary, so this matches
-        the entry by uri and flattens its HTML (error analysis, source extract,
+        the entry by id and flattens its HTML (error analysis, source extract,
         call stack) for AI analysis — no second fetch of the adt:// link.
         """
         if not dump_uri:
             return "Error: dump_uri is required"
-        key = dump_uri.split("#", 1)[0].split("?", 1)[0].strip()
+        key = dump_id(dump_uri.strip())
         # Try the recent feed first; if the dump is older than that window,
         # re-query bounded to its timestamp (first 14 digits of the id).
         windows: list[tuple[str | None, str | None]] = [(None, None)]
-        m = re.search(r"/dumps/(\d{14})", key)
+        m = re.match(r"(\d{14})", key)
         if m:
             windows.append((m.group(1), m.group(1)))
         last_err = None
@@ -3860,7 +4010,7 @@ class ADTClient:
                 last_err = dumps
                 continue
             for d in dumps:
-                if d["uri"].split("#", 1)[0] == key:
+                if dump_id(d["uri"]) == key:
                     summary = d.get("summary", "")
                     if not summary.strip():
                         return ("(dump entry has no summary; error="
@@ -3907,6 +4057,11 @@ class ADTClient:
         contracts = [c for c in st["contracts"]
                      if c["state"] or c["cloud"] or c["keyUser"]
                      or c["successors"]]
+        # SAP answers 200 without contracts for a name that does not exist.
+        if not contracts and self.object_info(
+                system, object_type, name, function_group)[0] == "missing":
+            return (f"Error: object not found ({object_type.upper()} "
+                    f"{name.upper()})")
         usable, note = cloud_release(contracts)
         head = (f"{obj.get('name', name.upper())} "
                 f"({obj.get('type', object_type.upper())}) - "
@@ -3958,6 +4113,9 @@ class ADTClient:
         contracts = [c for c in parse_release_state(resp.content)["contracts"]
                      if c["state"] or c["cloud"] or c["keyUser"]
                      or c["successors"]]
+        if not contracts and self.object_info(
+                system, ot, name, function_group)[0] == "missing":
+            return f"{label} not found"
         usable, note = cloud_release(contracts)
         if usable:
             return f"{label} RELEASED C1"
@@ -4011,14 +4169,16 @@ class ADTClient:
     def read_feed(self, system: System, feed: str,
                   from_date: str | None = None, to_date: str | None = None,
                   user: str | None = None, object: str | None = None,
-                  max: int = 50) -> str:
+                  max: int = 50, entry: int = 0) -> str:
         """Read one ABAP feed's entries, newest first.
 
         `feed` accepts an alias (gateway_log, system_messages, dumps, event_log,
         uri_errors, atc, contract_violations) or a case-insensitive substring of
         the catalog title. Filters (from_date/to_date as 'yyyy-mm-dd' prefixes,
         user, object substring) are applied to the parsed entries; `max` caps
-        the count. For full ST22 dump bodies use list_dumps / get_dump instead.
+        the count. entry=N returns the whole text of the N-th listed entry
+        instead of the list. For full ST22 dump bodies use list_dumps /
+        get_dump instead.
         """
         catalog = self._fetch_feed_catalog(system)
         if isinstance(catalog, str):
@@ -4068,11 +4228,22 @@ class ADTClient:
         if not entries:
             return f"No entries in feed {match['title']!r} for those filters."
         entries.sort(key=lambda e: e["date"], reverse=True)
-        lines = [f"{match['title']} ({len(entries)} entries, newest first):"]
-        for e in entries[:max]:
-            snippet = html_to_text(e["summary"]).replace("\n", " ")[:160]
+        if entry:
+            if not 1 <= entry <= len(entries):
+                return (f"Error: entry {entry} out of range (1-{len(entries)} "
+                        f"for those filters)")
+            e = entries[entry - 1]
+            return (f"{e['date']}  {e['author'] or '?'}  {e['title']}\n\n"
+                    + (html_to_text(e["summary"]) or "(no text)"))
+        lines = [f"{match['title']} ({len(entries)} entries, newest first; "
+                 f"entry=N reads one in full):"]
+        for i, e in enumerate(entries[:max], 1):
+            # A structured page (gateway log, dump) opens with section
+            # headings, not with anything the title does not already say.
+            snippet = "" if re.search(r"(?i)<h[1-6]\b", e["summary"]) else \
+                " ".join(html_to_text(e["summary"]).split())[:160]
             lines.append(
-                f"  {e['date']}  {e['author'] or '?':<12}  {e['title']}"
+                f"  {i:>2}. {e['date']}  {e['author'] or '?':<12}  {e['title']}"
                 + (f"\n      {snippet}" if snippet else ""))
         return "\n".join(lines)
 
@@ -4105,9 +4276,12 @@ class ADTClient:
         if is_login_page(resp):
             return (f"Error: session expired for system {system.name!r} "
                     f"— refresh cookies and retry")
-        # The configuration may also list released requests.
+        # The configuration may also list released requests, and other
+        # users' requests.
+        me = self.abap_user(system)
         rows = [r for r in parse_transports(resp.content)
-                if r["status"] in ("D", "L")]
+                if r["status"] in ("D", "L")
+                and (not me or not r["owner"] or r["owner"].upper() == me)]
         if not rows:
             return "No open transport requests."
         lines = [f"Open transport requests ({len(rows)}):"]
@@ -4466,7 +4640,7 @@ class ADTClient:
         elif ot == "BDEF":
             self._expand_bdef_context(system, main, blocks, depth, max_objects)
         elif ot == "CLAS":
-            self._expand_class_context(system, main, blocks)
+            self._expand_class_context(system, name, main, blocks)
         return "\n".join(blocks)
 
     def _add_dep_block(self, system: System, blocks: list, relation: str,
@@ -4535,7 +4709,7 @@ class ADTClient:
         for cls in deps["classes"]:
             self._add_dep_block(system, blocks, "IMPL_CLASS", cls, "CLAS")
 
-    def _expand_class_context(self, system: System, main: str,
+    def _expand_class_context(self, system: System, name: str, main: str,
                               blocks: list) -> None:
         deps = parse_class_dependencies(main)
         if deps["superclass"]:
@@ -4543,6 +4717,14 @@ class ADTClient:
                                 deps["superclass"], "CLAS")
         for intf in deps["interfaces"]:
             self._add_dep_block(system, blocks, "INTERFACE", intf, "INTF")
+        # A behavior pool's main is an empty shell; the handlers live in the
+        # local includes and the rules in the BDEF.
+        m = _BEHAVIOR_OF.search(main)
+        if m:
+            self._add_dep_block(system, blocks, "BEHAVIOR_OF", m.group(1),
+                                "BDEF")
+            blocks.append(f"* ---- {name.upper()} local handlers (outline) ----")
+            blocks.append(self.class_outline(system, name))
 
     # --- Write: stateful primitives (v_write Phase A) ---
 
@@ -5217,7 +5399,9 @@ class ADTClient:
         ok = 0
         for o, short in cloneable:
             name, new = o["name"], rename_map[o["name"].upper()]
-            desc = o.get("description") or f"Clone of {name}"
+            kind, info = self.object_info(source, short, name)
+            desc = (info.get("description") if kind == "exists" else "") \
+                or f"Clone of {name}"
             res = self._clone_one(source, target, short, name, new,
                                   target_package, desc, rename_map,
                                   o.get("uri", ""), transport)
