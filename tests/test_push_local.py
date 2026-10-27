@@ -371,6 +371,27 @@ def test_sync_class_writes_includes_in_order_and_checks_all(tmp_path):
     assert _state(d)["objects"]["CLAS:ZBP_A"]["check"] == "error"
 
 
+def test_sync_writes_all_before_checking_so_later_objects_are_seen(tmp_path):
+    # ZI_A uses ZI_B, which comes later in the manifest.
+    d = _case(tmp_path, [_ddls("ZI_A"), _ddls("ZI_B")],
+              {"DDLS/ZI_A.ddls": "select from ZI_B", "DDLS/ZI_B.ddls": "b"})
+    adt = FakeADT()
+    check = adt.check_artifacts
+
+    def check_needs_b(system, ot, name, sources, version="inactive"):
+        if name == "ZI_A" and adt.sources.get(("DDLS", "ZI_B", "main")) != "b":
+            return [{"type": "E", "text": "ZI_B unknown", "line": "1"}]
+        return check(system, ot, name, sources, version)
+
+    adt.check_artifacts = check_needs_b
+    out = push_local(adt, _system(), d, "sync", phase=1)
+    assert [c[0] for c in adt.calls if c[0] in ("put", "check")] == [
+        "put", "put", "check", "check"]
+    assert "ZI_B unknown" not in out
+    assert "SUMMARY ok=2 error=0" in push_local(adt, _system(), d, "activate",
+                                                phase=1)
+
+
 def test_sync_stops_after_a_failed_write(tmp_path):
     d = _case(tmp_path, [_ddls("ZI_A"), _ddls("ZI_B")],
               {"DDLS/ZI_A.ddls": "a", "DDLS/ZI_B.ddls": "b"})

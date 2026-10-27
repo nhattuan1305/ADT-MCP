@@ -403,7 +403,7 @@ class _Run:
     # --- run -----------------------------------------------------------------
 
     def execute(self) -> str:
-        current = ""
+        self.current = ""
         try:
             if self.mode == "deploy":
                 return self._deploy()
@@ -413,14 +413,16 @@ class _Run:
                 return self._status_all()
             if self.mode == "accept_sap":
                 return self._accept_all()
+            if self.mode == "sync":
+                return self._report(self._sync_all())
             for o in self.objs:
-                current = o.key
-                stop = (self._sync_one(o) if self.mode == "sync"
-                        else self._check_one(o))
+                self.current = o.key
+                stop = self._check_one(o)
                 if stop:
                     return self._report(f"at {o.key}: {_short(stop)}")
             return self._report()
         except SessionGone as e:
+            current = self.current
             return (f"{e} — push_local stopped at {current or 'start'}; "
                     f"finished objects are saved in {STATE_FILE}, rerun is "
                     f"safe\n{self._report(f'at {current}: session expired')}")
@@ -483,7 +485,7 @@ class _Run:
                 and str(mark.get("package", "")).upper() == self.package
                 and mark.get("case") == self.case)
 
-    def _sync_one(self, o: _Obj) -> str | None:
+    def _sync_one(self, o: _Obj, pending: list) -> str | None:
         kind, pkg = self._status(o)
         created = False
         fail = dict(created=False, written=False, written_roles=[],
@@ -608,16 +610,40 @@ class _Run:
                       + ", no source to check",
                       **dict(done, written=False), check="ok", errors=0)
             return None
+        # Not "ok" until checked: a run cut short must not let activate pass.
+        entry.update(check="pending", errors="?")
+        pending.append((o, status, done))
+        return None
+
+    def _sync_check(self, o: _Obj, status: str, done: dict) -> None:
+        entry = self.state[o.key]
         msgs = self._check(o, self.local[o.key])
         if isinstance(msgs, str):
             entry.update(check="error", errors=0)
             self._add(o, False, status + msgs, **done, check="error",
                       errors=0)
-            return None
+            return
         self._record_check(o, msgs, status, done)
         entry.update(check=self.results[-1]["check"],
                      errors=self.results[-1]["errors"])
-        return None
+
+    def _sync_all(self) -> str:
+        """Write every object, then check the written ones. A check sees the
+        inactive versions of the others, so an object may use one that comes
+        later in the manifest. Returns the stop reason, or ""."""
+        pending: list = []
+        stop = ""
+        for o in self.objs:
+            self.current = o.key
+            err = self._sync_one(o, pending)
+            if err:
+                stop = f"at {o.key}: {_short(err)}"
+                break
+        # Objects written before a stop are still checked, as before.
+        for o, status, done in pending:
+            self.current = o.key
+            self._sync_check(o, status, done)
+        return stop
 
     # --- status --------------------------------------------------------------
 
@@ -926,12 +952,9 @@ class _Run:
             return self._report(stop).split("\n", 1)[1]   # drop the head line
 
         # 1. sync
-        self.mode, stop = "sync", ""
+        self.mode = "sync"
         try:
-            for o in self.objs:
-                if self._sync_one(o):
-                    stop = f"at {o.key}"
-                    break
+            stop = self._sync_all()
         finally:
             self._save_state()
         data["sync"] = self.results
@@ -995,6 +1018,10 @@ class _Run:
             entry = self.state.get(o.key)
             if not entry or not entry.get("synced_at"):
                 refusals.append(f"{o.key}: never synced")
+                continue
+            if entry.get("check") == "pending":
+                refusals.append(f"{o.key}: written but not checked (the "
+                                f"last sync stopped before its check)")
                 continue
             if entry.get("check") != "ok":
                 refusals.append(f"{o.key}: last check had "
