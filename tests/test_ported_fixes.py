@@ -8,7 +8,7 @@ from adt_mcp.server import build_server
 
 def _system(**overrides):
     values = dict(
-        name="VNEXT", url="https://h.example", client="080", language="JA",
+        name="DEV-100", url="https://h.example", client="080", language="JA",
         auth="basic", username="u", password="p", cookie_file=None,
         cookie_string=None, allow_write=True, write_packages=None,
     )
@@ -23,7 +23,7 @@ def _client(handler):
 def test_registry_lookup_is_case_insensitive(tmp_path):
     registry = SystemRegistry(str(tmp_path / "systems.json"))
     registry.upsert(_system())
-    assert registry.get("vnext").name == "VNEXT"
+    assert registry.get("dev-100").name == "DEV-100"
 
 
 def test_streamable_http_ignores_stale_session_after_restart(tmp_path):

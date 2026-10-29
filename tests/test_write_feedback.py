@@ -20,7 +20,7 @@ ACT_ERROR = b'''<?xml version="1.0" encoding="utf-8"?>
   </msg>
 </chkl:messages>'''
 
-# Captured from VNEXT (2026-09-27). line="1"/"2" is the message index in the
+# Captured from a test tenant (2026-09-27). line="1"/"2" is the message index in the
 # DDIC log; the source position is only in href.
 ACT_REAL_DDIC = b'''<?xml version="1.0" encoding="utf-8"?><chkl:messages xmlns:chkl="http://www.sap.com/abapxml/checklist"><chkl:properties checkExecuted="true" activationExecuted="true" generationExecuted="false"/><msg objDescr="Database Table ZDIAGT1027A" type="E" line="1" href="/sap/bc/adt/ddic/tables/zdiagt1027a/source/main#start=6,13;end=6,24" code="DD_ABAP_LANG_VERS(013)"><shortText><txt>New ABAP Language version not allowed for object TABL ZDIAGT1027A</txt></shortText><t100Key msgid="DD_ABAP_LANG_VERS" msgno="013" msgv1="TABL" msgv2="ZDIAGT1027A"/></msg><msg objDescr="Database Table ZDIAGT1027A" type="E" line="2" href="/sap/bc/adt/ddic/tables/zdiagt1027a/source/main#start=6,13;end=6,24" code="D0(408)"><shortText><txt>TABL ZDIAGT1027A was not activated</txt></shortText></msg></chkl:messages>'''
 
@@ -37,7 +37,7 @@ LOGIN_PAGE = httpx.Response(
 
 def _system(**overrides):
     values = dict(
-        name="VNEXT", url="https://h.example", client="080", language="JA",
+        name="DEV-100", url="https://h.example", client="080", language="JA",
         auth="basic", username="u", password="p", cookie_file=None,
         cookie_string=None, allow_write=True, write_packages=None,
     )
@@ -194,39 +194,39 @@ def _keeper(tmp_path, adt, refresh_result="OK: captured 2 session cookies"):
 
 def test_keeper_retries_once_after_refresh(tmp_path):
     keeper, refreshes, _ = _keeper(tmp_path, _FakeADT())
-    answers = iter(["Error: session expired for system 'VNEXT'", "OK: data"])
-    assert keeper.call("VNEXT", lambda: next(answers)) == "OK: data"
-    assert refreshes == ["VNEXT"]
+    answers = iter(["Error: session expired for system 'DEV-100'", "OK: data"])
+    assert keeper.call("DEV-100", lambda: next(answers)) == "OK: data"
+    assert refreshes == ["DEV-100"]
 
 
 def test_keeper_probes_after_idle_and_refreshes_before_call(tmp_path):
     adt = _FakeADT()
     keeper, refreshes, now = _keeper(tmp_path, adt)
-    keeper.call("VNEXT", lambda: "OK")
+    keeper.call("DEV-100", lambda: "OK")
     assert adt.probes == 1              # first call: no history yet
-    keeper.call("VNEXT", lambda: "OK")
+    keeper.call("DEV-100", lambda: "OK")
     assert adt.probes == 1              # not idle: no probe
     now[0] += SessionKeeper.IDLE_SECONDS + 1
-    adt.status = "Error: session expired for system 'VNEXT'"
-    keeper.call("VNEXT", lambda: "OK")
-    assert adt.probes == 2 and refreshes == ["VNEXT"]
+    adt.status = "Error: session expired for system 'DEV-100'"
+    keeper.call("DEV-100", lambda: "OK")
+    assert adt.probes == 2 and refreshes == ["DEV-100"]
 
 
 def test_keeper_reports_failed_refresh_and_does_not_loop(tmp_path):
     keeper, refreshes, _ = _keeper(
         tmp_path, _FakeADT(), refresh_result="Error: login failed: timeout")
     result = keeper.call(
-        "VNEXT", lambda: "Error: session expired for system 'VNEXT'")
+        "DEV-100", lambda: "Error: session expired for system 'DEV-100'")
     assert "auto refresh failed: Error: login failed: timeout" in result
-    assert refreshes == ["VNEXT"]
+    assert refreshes == ["DEV-100"]
 
 
 def test_keeper_treats_rejected_csrf_as_expired_session(tmp_path):
     keeper, refreshes, _ = _keeper(tmp_path, _FakeADT())
     answers = iter(["Error: create failed (HTTP 403): CSRF Token Validation "
                     "Failed", "OK: created TABL ZT in ZPKG"])
-    assert keeper.call("VNEXT", lambda: next(answers)).startswith("OK: created")
-    assert refreshes == ["VNEXT"]
+    assert keeper.call("DEV-100", lambda: next(answers)).startswith("OK: created")
+    assert refreshes == ["DEV-100"]
 
 
 def test_keeper_leaves_basic_auth_systems_alone(tmp_path):

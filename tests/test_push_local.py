@@ -11,7 +11,7 @@ from adt_mcp.registry import System
 
 def _system(**overrides):
     values = dict(
-        name="VNEXT", url="https://h.example", client="080", language="EN",
+        name="DEV-100", url="https://h.example", client="080", language="EN",
         auth="basic", username="u", password="p", cookie_file=None,
         cookie_string=None, allow_write=True, write_packages=None,
     )
@@ -163,7 +163,7 @@ def test_server_exposes_push_local_in_core_mode(tmp_path, monkeypatch):
 
 from adt_mcp.push_local import push_local  # noqa: E402
 
-EXPIRED = "Error: session expired for system 'VNEXT' - refresh cookies and retry"
+EXPIRED = "Error: session expired for system 'DEV-100' - refresh cookies and retry"
 
 
 class FakeADT:
@@ -243,7 +243,7 @@ class FakeADT:
         return [c for c in self.calls if c[0] == kind]
 
 
-def _case(tmp_path, objects, files, system="VNEXT", package="ZPKG"):
+def _case(tmp_path, objects, files, system="DEV-100", package="ZPKG"):
     for rel, text in files.items():
         p = tmp_path / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -658,7 +658,7 @@ def test_rerun_after_create_and_failed_write_still_writes(tmp_path):
     adt.fail_put.add(("DDLS", "ZI_A", "main"))
     push_local(adt, _system(), d, "sync", phase=1)
     mark = _state(d)["objects"]["DDLS:ZI_A"]["created_by_this_manifest"]
-    assert mark["system"] == "VNEXT" and mark["package"] == "ZPKG"
+    assert mark["system"] == "DEV-100" and mark["package"] == "ZPKG"
     assert mark["case"] == "C1"
     adt.fail_put.clear()
     out = push_local(adt, _system(), d, "sync", phase=1)
@@ -886,7 +886,7 @@ def test_state_from_before_the_marker_still_counts_as_created_here(tmp_path):
     adt.sources[("DDLS", "ZI_A", "main")] = "old"
     from adt_mcp.push_local import source_hash
     (tmp_path / ".push-state.json").write_text(json.dumps({
-        "system": "VNEXT", "objects": {"DDLS:ZI_A": {
+        "system": "DEV-100", "objects": {"DDLS:ZI_A": {
             "files": {"main": {"local": "x", "sap": source_hash("old")}},
             "synced_at": "2026-09-30T10:00:00+07:00", "active": True,
             "check": "ok", "errors": 0}}}), encoding="utf-8")

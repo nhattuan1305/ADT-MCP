@@ -10,7 +10,7 @@ from adt_mcp.server import with_result
 
 
 def _system(**kw):
-    return System(name="VNEXT", url="https://h.example", client="080",
+    return System(name="DEV-100", url="https://h.example", client="080",
                   language="EN", auth="basic", username="u", password="p",
                   cookie_file=None, cookie_string=None, **kw)
 
@@ -84,7 +84,7 @@ def test_grep_ignores_missing_includes_but_finds_matches():
 
 
 def test_grep_and_package_source_pass_a_dead_session_on():
-    dead = "Error: session expired for system 'VNEXT' — refresh cookies"
+    dead = "Error: session expired for system 'DEV-100' — refresh cookies"
     c = _PkgClient(dead)
     assert c.grep_package(_system(), "ZPKG", "foo").startswith("Error:")
     assert c.get_package_source(_system(), "ZPKG").startswith("Error:")
@@ -211,7 +211,7 @@ def test_compare_source_uses_the_same_include_on_both_sides():
 
 
 def test_list_transports_queries_with_the_users_search_configuration():
-    # VNEXT: without configUri the tree is empty although requests are open.
+    # Test tenant: without configUri the tree is empty although requests are open.
     cfg_id = "FA163ED147011FD08BDA7925241F4F18"
     configs = (
         '<configurations:configurations xmlns:configurations="http://www.sap.com/adt/configurations">'
@@ -222,10 +222,10 @@ def test_list_transports_queries_with_the_users_search_configuration():
         '</configurations:configurations>')
     tree = (
         '<tm:root xmlns:tm="http://www.sap.com/cts/adt/tm"><tm:workbench><tm:target>'
-        '<tm:modifiable><tm:request tm:number="PKOK900294" tm:owner="CB1" '
-        'tm:desc="open" tm:type="K" tm:status="D"><tm:task tm:number="PKOK900295" '
+        '<tm:modifiable><tm:request tm:number="DEVK900294" tm:owner="CB1" '
+        'tm:desc="open" tm:type="K" tm:status="D"><tm:task tm:number="DEVK900295" '
         'tm:status="D"/></tm:request></tm:modifiable><tm:released>'
-        '<tm:request tm:number="PKOK900001" tm:owner="CB1" tm:desc="old" '
+        '<tm:request tm:number="DEVK900001" tm:owner="CB1" tm:desc="old" '
         'tm:type="K" tm:status="R"/></tm:released></tm:target></tm:workbench></tm:root>')
 
     def handler(request):
@@ -236,12 +236,12 @@ def test_list_transports_queries_with_the_users_search_configuration():
             return httpx.Response(200, text=tree)
         return httpx.Response(200, text='<tm:root xmlns:tm="http://www.sap.com/cts/adt/tm"/>')
     out = _client(handler).list_transports(_system())
-    assert "PKOK900294" in out
-    assert "PKOK900295" not in out and "PKOK900001" not in out
+    assert "DEVK900294" in out
+    assert "DEVK900295" not in out and "DEVK900001" not in out
 
 
 def test_compare_source_line_ending_only_difference_is_identical():
-    # Seen on VNEXT: the DDLS version had a final newline the current one lacks.
+    # Seen on a test tenant: the DDLS version had a final newline the current one lacks.
     def handler(request):
         if "/versions/" in request.url.path:
             return httpx.Response(200, text="a\r\nb\n")

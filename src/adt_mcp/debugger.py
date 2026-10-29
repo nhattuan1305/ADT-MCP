@@ -426,7 +426,7 @@ def parse_watchpoints(data: bytes) -> list[dict]:
 def set_watchpoint(session: DebugSession, variable: str,
                    condition: str = "") -> list[dict]:
     """Stop when `variable` changes (and `condition` holds); then stepContinue.
-    Measured on VNEXT: each stepContinue stops on the line after the change.
+    Measured on a test tenant: each stepContinue stops on the line after the change.
     A watchpoint lives as long as the debug session."""
     name = (variable or "").strip().upper()
     if not name:

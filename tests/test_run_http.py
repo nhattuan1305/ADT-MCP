@@ -18,7 +18,7 @@ JOB = "/sap/bc/http/sap/zsrv_adt_plugin_exec_jobclass"
 
 
 def _session(handler) -> DebugSession:
-    system = System(name="VNEXT", url="https://h.example", client="080",
+    system = System(name="DEV-100", url="https://h.example", client="080",
                     language="EN", auth="basic", username="u", password="p",
                     cookie_file=None, cookie_string=None)
     session = DebugSession(system)
@@ -176,10 +176,10 @@ def test_binary_body_is_reported_by_size():
 def test_caught_run_points_at_debug_attach():
     debuggee = {"line": 57, "uri": "/sap/bc/adt/oo/classes/zbp_x#start=57"}
     out = dbg.format_run("POST /x", {"state": "caught", "debuggee": debuggee},
-                         "VNEXT")
+                         "DEV-100")
     assert out.startswith("caught: POST /x stopped at line 57")
     assert "debug_attach" in out
-    assert dbg.format_run("X", {"state": "done", "text": "hi"}, "VNEXT") == "hi"
+    assert dbg.format_run("X", {"state": "done", "text": "hi"}, "DEV-100") == "hi"
 
 
 # --- api=True: inbound APIs on the "-api" host, basic auth ------------------
@@ -317,7 +317,7 @@ def test_debug_user_overrides_the_logged_on_user():
 
     class Pool:
         def identity(self, system):
-            return {"userName": "CB9980000009"}
+            return {"userName": "CB0000000009"}
 
     def system(**extra):
         return System(name="MTC", url="https://h.example", client="100",
@@ -326,5 +326,5 @@ def test_debug_user_overrides_the_logged_on_user():
                       **extra)
 
     manager = DebugManager(Pool())
-    assert manager.user(system()) == "CB9980000009"
+    assert manager.user(system()) == "CB0000000009"
     assert manager.user(system(debug_user=" cc0000000002 ")) == "CC0000000002"

@@ -11,7 +11,7 @@ from adt_mcp.server import SessionKeeper
 
 
 def _system(auth="cookie", **kw):
-    return System(name="VNEXT", url="https://h.example", client="080",
+    return System(name="DEV-100", url="https://h.example", client="080",
                   language="EN", auth=auth, username=kw.pop("username", "u"),
                   password=kw.pop("password", "p"), cookie_file="c.txt",
                   cookie_string=None, **kw)
@@ -38,7 +38,7 @@ class _Pool(DebugSessionPool):
 
 
 def _expired():
-    return DebugError(302, EXPIRED, "VNEXT", "run")
+    return DebugError(302, EXPIRED, "DEV-100", "run")
 
 
 def test_expired_channel_logs_in_again_and_repeats_the_call():
@@ -74,7 +74,7 @@ def test_other_errors_and_basic_auth_are_not_retried():
     pool = _Pool()
 
     def fn(session):
-        raise DebugError(500, "dump", "VNEXT", "run")
+        raise DebugError(500, "dump", "DEV-100", "run")
     with pytest.raises(DebugError):
         pool.run(_system(), CONTROL, fn)
     with pytest.raises(DebugError):
@@ -87,10 +87,10 @@ def test_keeper_without_credentials_says_where_to_log_in(tmp_path):
     reg.upsert(_system(password=None))
     keeper = SessionKeeper(reg, ADTClient(httpx.Client()),
                            refresh=lambda s: pytest.fail("must not log in"))
-    out = keeper.call("VNEXT", lambda: "Error: session expired for system "
-                                       "'VNEXT' — refresh cookies and retry")
+    out = keeper.call("DEV-100", lambda: "Error: session expired for system "
+                                       "'DEV-100' — refresh cookies and retry")
     assert out.endswith("log in again from the web admin, then retry)")
-    assert keeper.call("VNEXT", lambda: "OK") == "OK"
+    assert keeper.call("DEV-100", lambda: "OK") == "OK"
 
 
 def test_keeper_relogin_is_silent(tmp_path):
@@ -105,6 +105,6 @@ def test_keeper_relogin_is_silent(tmp_path):
 
     def fn():
         calls.append(1)
-        return ("Error: session expired for system 'VNEXT'" if len(calls) == 1
+        return ("Error: session expired for system 'DEV-100'" if len(calls) == 1
                 else "result")
-    assert keeper.call("VNEXT", fn) == "result" and len(calls) == 2
+    assert keeper.call("DEV-100", fn) == "result" and len(calls) == 2

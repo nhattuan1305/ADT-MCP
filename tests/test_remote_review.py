@@ -17,7 +17,7 @@ from adt_mcp.registry import System, SystemRegistry
 
 
 def _system(**kw):
-    base = dict(name="VNEXT", url="https://h.example", client="080",
+    base = dict(name="DEV-100", url="https://h.example", client="080",
                 language="EN", auth="basic", username="u", password="p",
                 cookie_file=None, cookie_string=None)
     base.update(kw)
@@ -58,11 +58,11 @@ def test_files_off_refuses_every_file_parameter(tmp_path, monkeypatch):
                 {"id": "a", "sql": "T"}]}),
             ("data_preview_batch", {"queries": [
                 {"id": "a", "sql": "T", "out": "a.txt"}]})]:
-        out = _call(mcp, name, {"system": "VNEXT", **args})
+        out = _call(mcp, name, {"system": "DEV-100", **args})
         assert out.startswith("Error: this ADT-MCP runs on another machine"), (
             name, out)
     # Without a file parameter the tool still works.
-    assert _call(mcp, "get_source", {"system": "VNEXT", "object_type": "PROG",
+    assert _call(mcp, "get_source", {"system": "DEV-100", "object_type": "PROG",
                                      "name": "Z"}) == "REPORT z."
 
 
@@ -94,7 +94,7 @@ def test_check_connection_relogs_an_expired_cookie_system(tmp_path):
         return "OK: captured 3 cookies"
     mcp.session_keeper._refresh = relogin
     out = _call(mcp, "check_connection", {})
-    assert "VNEXT: ✅ connected" in out
+    assert "DEV-100: ✅ connected" in out
 
 
 def test_check_connection_reports_a_failed_relogin(tmp_path):
@@ -204,7 +204,7 @@ def test_html_to_text_keeps_headings_and_source_lines_apart():
 
 
 DUMP_URI = ("/sap/bc/adt/runtime/dumps/20261025093012vhost_SID_00%20%20%20%20"
-            "%20%20CB9980000020%20%20%201")
+            "%20%20CB0000000001%20%20%201")
 DUMPS = (f'<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>{DUMP_URI}</id>'
          '<title>ZERO_DIVIDE</title><updated>2026-10-25T09:30:12Z</updated>'
          '<summary>&lt;h3&gt;What happened?&lt;/h3&gt;Division by 0</summary>'
@@ -214,7 +214,7 @@ DUMPS = (f'<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>{DUMP_URI}</id>'
 def test_list_dumps_shows_a_short_id_that_get_dump_takes():
     adt = _client(lambda r: httpx.Response(200, content=DUMPS))
     short = dump_id(DUMP_URI)
-    assert short == "20261025093012vhost_SID_00~CB9980000020~1"
+    assert short == "20261025093012vhost_SID_00~CB0000000001~1"
     assert f"id: {short}" in adt.list_dumps(_system())
     assert "Division by 0" in adt.get_dump(_system(), short)
     assert "Division by 0" in adt.get_dump(_system(), DUMP_URI)
@@ -280,7 +280,7 @@ def test_find_references_skips_packages_and_self(tmp_path):
         return httpx.Response(200, content=refs)
     mcp = _server(tmp_path, handler)
     out = _call(mcp, "find_references", {
-        "system": "VNEXT", "object_uri": "/sap/bc/adt/oo/classes/zcl_a"})
+        "system": "DEV-100", "object_uri": "/sap/bc/adt/oo/classes/zcl_a"})
     assert out.splitlines() == [
         "CLAS/OC    ZCL_USER\t[/sap/bc/adt/oo/classes/zcl_user]"]
 
@@ -329,7 +329,7 @@ def test_search_hides_stob_twins_and_puts_the_exact_name_first(tmp_path):
            b'<adtcore:objectReference adtcore:name="ZI_X" adtcore:type="DDLS/DF" adtcore:uri="/c"/>'
            b'</adtcore:objectReferences>')
     mcp = _server(tmp_path, lambda r: httpx.Response(200, content=xml))
-    out = _call(mcp, "search_objects", {"system": "VNEXT", "query": "ZI_X*"})
+    out = _call(mcp, "search_objects", {"system": "DEV-100", "query": "ZI_X*"})
     assert [l.split()[1] for l in out.splitlines()] == ["ZI_X", "ZI_X_EXT"]
     assert "STOB" not in out
 
@@ -392,9 +392,9 @@ def test_object_info_batch_takes_msag_and_shows_the_description():
 def test_list_transports_leaves_out_other_users_requests():
     tree = ('<tm:root xmlns:tm="http://www.sap.com/cts/adt/tm"><tm:workbench>'
             '<tm:target><tm:modifiable>'
-            '<tm:request tm:number="PKOK900001" tm:owner="CB1" tm:desc="mine" '
+            '<tm:request tm:number="DEVK900001" tm:owner="CB1" tm:desc="mine" '
             'tm:type="K" tm:status="D"/>'
-            '<tm:request tm:number="PKOK900002" tm:owner="CB2" tm:desc="theirs" '
+            '<tm:request tm:number="DEVK900002" tm:owner="CB2" tm:desc="theirs" '
             'tm:type="K" tm:status="D"/>'
             '</tm:modifiable></tm:target></tm:workbench></tm:root>')
 
@@ -405,7 +405,7 @@ def test_list_transports_leaves_out_other_users_requests():
             return httpx.Response(404)
         return httpx.Response(200, text=tree)
     out = _client(handler).list_transports(_system())
-    assert "PKOK900001" in out and "PKOK900002" not in out
+    assert "DEVK900001" in out and "DEVK900002" not in out
 
 
 # --- #10 / #11 debugger ---------------------------------------------------------
@@ -436,7 +436,7 @@ def test_debug_variables_names_the_ones_not_found(tmp_path):
     mcp.debug_manager.require_attached = lambda s: None
     mcp.debug_manager.run_attached = lambda s, fn: [
         {"name": "LV_A", "value": "1", "type": "I", "meta": "", "id": ""}]
-    out = _call(mcp, "debug_variables", {"system": "VNEXT",
+    out = _call(mcp, "debug_variables", {"system": "DEV-100",
                                          "names": ["lv_a", "lv_typo"]})
     assert out.splitlines() == ["LV_A = 1  [I]",
                                 "not found (not in scope at this line?): lv_typo"]
@@ -447,7 +447,7 @@ def test_debug_variables_names_the_ones_not_found(tmp_path):
 def test_create_object_ends_with_result_json(tmp_path):
     mcp = _server(tmp_path, lambda r: httpx.Response(200))
     mcp.adt.create_object = lambda *a, **k: "OK: created DDLS ZI_A in ZPKG"
-    out = _call(mcp, "create_object", {"system": "VNEXT", "object_type": "DDLS",
+    out = _call(mcp, "create_object", {"system": "DEV-100", "object_type": "DDLS",
                                        "name": "ZI_A", "package": "ZPKG"})
     res = json.loads(out.split("RESULT_JSON ")[1])
     assert res == {"tool": "create_object", "object": "DDLS ZI_A",
@@ -483,7 +483,7 @@ def test_warm_exec_logs_the_channel_in_but_never_waits_for_a_run():
 
 # --- second round: what the tester still saw after deploying ------------------
 
-# Shapes copied from VNEXT: a dump marks the stopped line ">>>>" (links and
+# Shapes copied from a test tenant: a dump marks the stopped line ">>>>" (links and
 # quotes well formed); a gateway log entry marks it ">>" with an unclosed
 # quote in the class and an unclosed <a>.
 DUMP_HTML = (
@@ -599,7 +599,7 @@ def test_cross_trace_tools_are_hidden(tmp_path):
 
 
 def test_package_listing_drops_the_descriptions_sap_gets_wrong(tmp_path):
-    # Shape from VNEXT: the DDLS carries the name of the TTYP before it.
+    # Shape from a test tenant: the DDLS carries the name of the TTYP before it.
     nodes = (b'<asx:abap xmlns:asx="http://www.sap.com/abapxml"><asx:values><DATA>'
              b'<TREE_CONTENT><SEU_ADT_REPOSITORY_OBJ_NODE><OBJECT_TYPE>DDLS/DF'
              b'</OBJECT_TYPE><OBJECT_NAME>ZC_MCP_WT_02</OBJECT_NAME><OBJECT_URI>'
@@ -612,6 +612,6 @@ def test_package_listing_drops_the_descriptions_sap_gets_wrong(tmp_path):
             return _csrf(request)
         return httpx.Response(200, content=nodes)
     mcp = _server(tmp_path, handler)
-    out = _call(mcp, "list_package", {"system": "VNEXT", "package": "ZVNEXT_003"})
+    out = _call(mcp, "list_package", {"system": "DEV-100", "package": "ZDEMO"})
     assert out == ("DDLS/DF    ZC_MCP_WT_02\t"
                    "[/sap/bc/adt/ddic/ddl/sources/zc_mcp_wt_02]")

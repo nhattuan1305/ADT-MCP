@@ -1,6 +1,6 @@
 """ATC, cross trace, SQL trace, job catalog, go-to-definition, where-used
 snippets and the extra breakpoint kinds. Payloads are trimmed copies of what
-VNEXT (S/4HANA Cloud) returned."""
+a test tenant (S/4HANA Cloud) returned."""
 import json
 
 import httpx
@@ -14,7 +14,7 @@ from adt_mcp.registry import System
 
 
 def _system():
-    return System(name="VNEXT", url="https://h.example", client="080",
+    return System(name="DEV-100", url="https://h.example", client="080",
                   language="EN", auth="basic", username="u", password="p",
                   cookie_file=None, cookie_string=None)
 
@@ -101,7 +101,7 @@ def test_parse_crosstrace_skips_the_activation_nested_in_a_trace():
 # --- breakpoints ----------------------------------------------------------------
 
 def test_message_breakpoint_always_sends_msgno():
-    # VNEXT: "attribute 'msgNo' expected"; an empty msgNo means any number.
+    # Test tenant: "attribute 'msgNo' expected"; an empty msgNo means any number.
     xml = dbg.build_breakpoints_body(
         [{"kind": "message", "msg_id": "zmsg", "msg_type": "e"}], "CB1")
     assert 'kind="message"' in xml

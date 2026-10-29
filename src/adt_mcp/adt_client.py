@@ -787,7 +787,7 @@ def parse_nodestructure(data: bytes) -> list[dict]:
         # objects (seen on S/4HANA Cloud); it is not an object.
         if not name or not obj_type:
             continue
-        # DESCRIPTION is not read: on VNEXT (2026-10-25) it was empty for most
+        # DESCRIPTION is not read: on a test tenant (2026-10-25) it was empty for most
         # nodes and another node's text for the rest (DDLS ZC_MCP_WT_02 came
         # with "ZRSWSOURCET", the TTYP listed before it). Real descriptions:
         # get_object_info / object_info.
@@ -1412,7 +1412,7 @@ _POS = re.compile(r"#start=(\d+),(\d+)(?:;end=(\d+),(\d+))?$")
 def parse_quickfix_deltas(data: bytes) -> list[dict]:
     """quick fix proposal result -> [{uri, start, end, content, name}]: the
     text that replaces start..end (end None = insert) in the source at uri.
-    Lines count from 1, columns from 0, end exclusive (read on VNEXT)."""
+    Lines count from 1, columns from 0, end exclusive (read on a test tenant)."""
     out = []
     for unit in ET.fromstring(data).iter():
         if _localname(unit.tag) != "unit":
@@ -1673,7 +1673,7 @@ def parse_dumps_feed(data: bytes) -> list[dict]:
 
 def dump_id(uri: str) -> str:
     """Short id of a dump uri: its last segment with the %20 padding folded,
-    e.g. '20261025093012host_SID_00~CB9980000020~1'. get_dump takes either."""
+    e.g. '20261025093012host_SID_00~CB0000000001~1'. get_dump takes either."""
     last = uri.split("#", 1)[0].split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
     return "~".join(unquote(last).split())
 
@@ -2084,7 +2084,7 @@ CREATE_TYPES = {
              'xmlns:blue="http://www.sap.com/wbobj/blue"',
              "TABL/DS", "application/vnd.sap.adt.structures.v2+xml", True),
     # CDS type (simple / enum), scalar function, aspect, entity buffer: root
-    # element and adtcore:type read from existing objects on VNEXT.
+    # element and adtcore:type read from existing objects on a test tenant.
     "DRTY": ("/sap/bc/adt/ddic/drty/sources", "blue:blueSource",
              'xmlns:blue="http://www.sap.com/wbobj/blue"',
              "DRTY/STY", "application/vnd.sap.adt.blues.v1+xml", True),
@@ -2121,7 +2121,7 @@ CREATE_TYPES = {
 }
 
 # Property objects read and written as one XML document at the object's own
-# URL (no /source/main), like Eclipse's domain editor (traced on VNEXT).
+# URL (no /source/main), like Eclipse's domain editor (traced on a test tenant).
 XML_DOC_TYPES = {"DOMA": "application/vnd.sap.adt.domains.v2+xml",
                  "DTEL": "application/vnd.sap.adt.dataelements.v2+xml",
                  "TTYP": "application/vnd.sap.adt.tabletype.v1+xml",
@@ -2148,14 +2148,14 @@ def with_root_attrs(xml: str, attrs: dict[str, str]) -> str:
 
 def with_text_language(xml: str, language: str) -> str:
     """Without masterLanguage SAP saves a domain but silently drops its
-    fixed-value texts (seen on VNEXT); data element labels are texts too."""
+    fixed-value texts (seen on a test tenant); data element labels are texts too."""
     return with_root_attrs(xml, {"masterLanguage": language,
                                  "language": language})
 
 # Server-driven (form) objects: their source is JSON. Created like a blue
 # source, with the creation wizard's fields as additionalCreationProperties
 # (traced from Eclipse for SAJC). type -> (collection, adtcore:type, blues
-# version), from the VNEXT discovery: every collection with a $schema whose
+# version), from a test tenant's discovery: every collection with a $schema whose
 # accept is a blues type. adtcore:type comes from the discovery category term;
 # only SAJC is confirmed against a created object.
 SDF_TYPES = {
@@ -2236,11 +2236,11 @@ def build_creation_body(object_type: str, name: str, package: str,
     #  - adtcore:abapLanguageVersion: without it the server defaults to the
     #    classic version and rejects the write with HTTP 403 / authorization
     #    object S_ABPLNGVS ("not authorized to make changes"). On ABAP Cloud it
-    #    must be "cloudDevelopment". Verified against my422346 (DDLS/DDLX/SRVD/
+    #    must be "cloudDevelopment". Verified on a test tenant (DDLS/DDLX/SRVD/
     #    TABL create return 201 only with all three present).
     # adtcore:responsible maps to the ABAP user field XUBNAME (CHAR12). Emit it
     # only when it's a plausible SAP user name (<=12 chars, no '@'); an IAS email
-    # login (e.g. "nhatpd@vnext.vn") or any over-long value makes SADT_BLUE_SOURCE
+    # login (e.g. "user@example.com") or any over-long value makes SADT_BLUE_SOURCE
     # fail to deserialize (400, XML offset at the responsible attr). When omitted
     # the server fills it from the session user — verified to return 201.
     resp = (responsible or "").strip()
@@ -2272,7 +2272,7 @@ def build_creation_body(object_type: str, name: str, package: str,
     if ot == "CLAS" and behavior_definition:
         # A behavior pool, as Eclipse's quick fix on a BDEF creates it: SAP
         # then generates the local handler/saver classes with every method
-        # the BDEF needs. Both markers read back from such a class on VNEXT.
+        # the BDEF needs. Both markers read back from such a class on a test tenant.
         return (head + ' class:category="behaviorPool">\n'
                 f'  <adtcore:packageRef adtcore:name="{package}"/>\n'
                 f'  <class:rootEntityRef adtcore:name='
@@ -2913,7 +2913,7 @@ class ADTClient:
         """quickSearch. object_type (CLAS, DDLS…), user (responsible) and
         released (released under any contract, C0 and key-user-only too)
         narrow it on the server.
-        packageName is in the URI template too, but VNEXT ignores it."""
+        packageName is in the URI template too, but the test tenant ignores it."""
         url = (f"{base_url(system.url)}/sap/bc/adt/repository/"
                f"informationsystem/search?operation=quickSearch"
                f"&query={quote(query, safe='*')}&maxResults={max_results}")
@@ -3188,7 +3188,7 @@ class ADTClient:
         want = (symbol or "").strip()
         if want:
             # Inside the word: on its first character SAP may resolve the
-            # token before it instead (measured on VNEXT). Every whole-word
+            # token before it instead (measured on a test tenant). Every whole-word
             # hit is a candidate — the first may sit in a string template.
             cols = [m.start() + len(want) // 2 for m in re.finditer(
                 rf"(?<!\w){re.escape(want)}(?!\w)", text, re.IGNORECASE)]
@@ -3816,8 +3816,8 @@ class ADTClient:
                 timeout: int = 300) -> str:
         """Run ATC on objects or a package: create a worklist, run it, read
         the findings. variant "" = the system's check variant (on ABAP Cloud
-        ABAP_CLOUD_DEVELOPMENT_DEFAULT). Measured on VNEXT: package
-        ZRAP_SE16N 19s; ZVNEXT_003 ran past 300s."""
+        ABAP_CLOUD_DEVELOPMENT_DEFAULT). Measured on a test tenant: a
+        small package 19s; a large one ran past 300s."""
         base = base_url(system.url)
         q = f"sap-client={system.client}"
         try:
@@ -4629,8 +4629,8 @@ class ADTClient:
         Reads the CTS transport organizer tree. Each line shows the request
         number to pass as `transport` to create_object/update_source.
         """
-        # Without the user's search configuration, newer systems (seen on
-        # VNEXT) answer an empty tree even when requests are open.
+        # Without the user's search configuration, newer systems (seen on a
+        # test tenant) answer an empty tree even when requests are open.
         cfg = self._transport_config_uri(system)
         query = f"&targets=true&configUri={quote(cfg, safe='')}" if cfg else ""
         url = (f"{base_url(system.url)}{self.TRANSPORTS_BASE}"
@@ -4801,7 +4801,7 @@ class ADTClient:
 
     # --- Service binding publish ---
 
-    # Publish and unpublish each took ~130 s on VNEXT.
+    # Publish and unpublish each took ~130 s on a test tenant.
     PUBLISH_TIMEOUT = 300.0
 
     def _read_binding(self, system: System, name: str) -> dict | str:
@@ -5496,7 +5496,7 @@ class ADTClient:
         lang = system.language.upper()
         desc = html.escape(description or name, quote=True)
         # A new package of a local component (ZLOCAL, type J) cannot record
-        # changes; Eclipse sends false and no transport (traced on VNEXT).
+        # changes; Eclipse sends false and no transport (traced on a test tenant).
         record = ("false" if attr("softwareComponent", "type") == "J"
                   else attr("attributes", "recordChanges") or "false")
         # Unlike other objects, a package is refused without a responsible.
@@ -5940,7 +5940,7 @@ class ADTClient:
         if creation_properties and ot not in SDF_TYPES:
             return ("Error: creation_properties applies to server-driven "
                     "(JSON) types only, e.g. SAJC")
-        # srvb:category as SAP stores it: 0 = UI, 1 = Web API (read on VNEXT).
+        # srvb:category as SAP stores it: 0 = UI, 1 = Web API (read on a test tenant).
         category = {"UI": "0", "WEB_API": "1", "0": "0", "1": "1"}.get(
             (binding_category or "UI").strip().upper())
         if category is None:

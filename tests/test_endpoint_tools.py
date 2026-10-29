@@ -11,7 +11,7 @@ from adt_mcp.registry import System
 def _system(**kw):
     kw.setdefault("allow_write", True)
     kw.setdefault("write_packages", ["Z*"])
-    return System(name="VNEXT", url="https://h.example", client="080",
+    return System(name="DEV-100", url="https://h.example", client="080",
                   language="EN", auth="basic", username="u", password="p",
                   cookie_file=None, cookie_string=None, **kw)
 
@@ -61,7 +61,7 @@ def test_search_objects_without_filters_is_unchanged():
 # --- transport from the lock -------------------------------------------------
 
 LOCK = (b'<asx:abap xmlns:asx="http://www.sap.com/abapxml"><asx:values><DATA>'
-        b'<LOCK_HANDLE>H1</LOCK_HANDLE><CORRNR>PKOK900294</CORRNR>'
+        b'<LOCK_HANDLE>H1</LOCK_HANDLE><CORRNR>DEVK900294</CORRNR>'
         b'<CORRUSER>CB1</CORRUSER></DATA></asx:values></asx:abap>')
 
 
@@ -86,12 +86,12 @@ def _edit(transport):
 
 
 def test_write_without_transport_uses_the_request_from_the_lock():
-    assert "&corrNr=PKOK900294" in _edit(None)
+    assert "&corrNr=DEVK900294" in _edit(None)
 
 
 def test_explicit_transport_wins_over_the_lock():
-    url = _edit("PKOK900999")
-    assert "&corrNr=PKOK900999" in url and "PKOK900294" not in url
+    url = _edit("DEVK900999")
+    assert "&corrNr=DEVK900999" in url and "DEVK900294" not in url
 
 
 # --- transport check before create -------------------------------------------
@@ -110,12 +110,12 @@ def _check_xml(recording="X", requests=(), lock=""):
 
 
 def test_parse_transport_check_reads_requests_and_lock():
-    tc = parse_transport_check(_check_xml(requests=[("PKOK900294", "Rec")],
-                                          lock="PKOK900111"))
+    tc = parse_transport_check(_check_xml(requests=[("DEVK900294", "Rec")],
+                                          lock="DEVK900111"))
     assert tc["result"] == "S" and tc["recording"] == "X"
-    assert tc["requests"] == [{"number": "PKOK900294", "description": "Rec",
+    assert tc["requests"] == [{"number": "DEVK900294", "description": "Rec",
                                "owner": "CB1"}]
-    assert tc["locked_in"] == "PKOK900111"
+    assert tc["locked_in"] == "DEVK900111"
 
 
 def _create(check_body):
@@ -132,21 +132,21 @@ def _create(check_body):
             return httpx.Response(200, content=check_body)
         return httpx.Response(201)
     out = _client(handler).create_object(_system(), "CLAS", "ZCL_NEW",
-                                         "ZVNEXT_003", "d")
+                                         "ZDEMO", "d")
     return out, posts
 
 
 def test_create_without_transport_in_recording_package_stops_and_lists():
-    out, posts = _create(_check_xml(requests=[("PKOK900294", "Rec")]))
-    assert out.startswith("Error: package ZVNEXT_003 records changes")
-    assert "PKOK900294 Rec" in out and "Nothing was created" in out
+    out, posts = _create(_check_xml(requests=[("DEVK900294", "Rec")]))
+    assert out.startswith("Error: package ZDEMO records changes")
+    assert "DEVK900294 Rec" in out and "Nothing was created" in out
     assert not any("/oo/classes" in p for p in posts)
 
 
 def test_create_uses_the_request_the_object_is_locked_in():
-    out, posts = _create(_check_xml(lock="PKOK900111"))
+    out, posts = _create(_check_xml(lock="DEVK900111"))
     create = [p for p in posts if "/oo/classes" in p][0]
-    assert out.startswith("OK") and "corrNr=PKOK900111" in create
+    assert out.startswith("OK") and "corrNr=DEVK900111" in create
 
 
 def test_create_in_local_package_goes_ahead_without_transport():
@@ -279,10 +279,10 @@ def test_dependency_tree_renders_levels_and_marks_repeats():
 # --- users -------------------------------------------------------------------
 
 USERS = ('<atom:feed xmlns:atom="http://www.w3.org/2005/Atom">'
-         '<atom:entry><atom:id>CB9980000020</atom:id>'
-         '<atom:title>Phạm Đăng Nhật</atom:title></atom:entry>'
-         '<atom:entry><atom:id>CB9980000000</atom:id>'
-         '<atom:title>Tan Nguyen Duy</atom:title></atom:entry>'
+         '<atom:entry><atom:id>CB0000000001</atom:id>'
+         '<atom:title>Trần Đăng Minh</atom:title></atom:entry>'
+         '<atom:entry><atom:id>CB0000000002</atom:id>'
+         '<atom:title>Le Van Demo</atom:title></atom:entry>'
          '</atom:feed>').encode()
 
 
@@ -293,8 +293,8 @@ def test_find_user_ignores_case_and_accents_and_reads_the_list_once():
         reads.append(1)
         return httpx.Response(200, content=USERS)
     adt = _client(handler)
-    assert adt.find_users(_system(), "dang nhat") == "CB9980000020  Phạm Đăng Nhật"
-    assert adt.find_users(_system(), "ĐĂNG").startswith("CB9980000020")
+    assert adt.find_users(_system(), "dang minh") == "CB0000000001  Trần Đăng Minh"
+    assert adt.find_users(_system(), "ĐĂNG").startswith("CB0000000001")
     assert "No user matches" in adt.find_users(_system(), "zzz")
     assert len(reads) == 1
 
@@ -302,13 +302,13 @@ def test_find_user_ignores_case_and_accents_and_reads_the_list_once():
 def test_get_object_info_names_users_and_shows_the_transport():
     meta = (b'<class:abapClass xmlns:class="http://www.sap.com/adt/oo/classes" '
             b'xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZCL_X" '
-            b'adtcore:changedBy="CB9980000020" adtcore:createdBy="CB9980000020" '
+            b'adtcore:changedBy="CB0000000001" adtcore:createdBy="CB0000000001" '
             b'adtcore:changedAt="2026-10-24T14:40:04Z" '
             b'adtcore:createdAt="2026-10-24T14:40:04Z">'
-            b'<adtcore:packageRef adtcore:name="ZVNEXT_003"/></class:abapClass>')
+            b'<adtcore:packageRef adtcore:name="ZDEMO"/></class:abapClass>')
     trs = (b'<tpr:transportProperties xmlns:tpr="http://www.sap.com/adt/ris/'
-           b'transportProperties"><tpr:transport number="PKOK900294" '
-           b'description="Rec" owner="CB9980000020" status="D"/>'
+           b'transportProperties"><tpr:transport number="DEVK900294" '
+           b'description="Rec" owner="CB0000000001" status="D"/>'
            b'</tpr:transportProperties>')
 
     def handler(request):
@@ -321,8 +321,8 @@ def test_get_object_info_names_users_and_shows_the_transport():
             return httpx.Response(200, content=b"<x/>")
         return httpx.Response(200, content=meta)
     out = _client(handler).get_object_info(_system(), "CLAS", "ZCL_X")
-    assert "by CB9980000020 (Phạm Đăng Nhật)" in out
-    assert ("transport: PKOK900294 (modifiable, CB9980000020 (Phạm Đăng Nhật)) "
+    assert "by CB0000000001 (Trần Đăng Minh)" in out
+    assert ("transport: DEVK900294 (modifiable, CB0000000001 (Trần Đăng Minh)) "
             "Rec") in out
 
 
@@ -332,7 +332,7 @@ def _binding(published="false", version="V4"):
     return (f'<srvb:serviceBinding xmlns:srvb="http://www.sap.com/adt/ddic/'
             f'ServiceBindings" xmlns:adtcore="http://www.sap.com/adt/core" '
             f'srvb:published="{published}" adtcore:name="ZUI_X_O4">'
-            f'<adtcore:packageRef adtcore:name="ZVNEXT_003"/>'
+            f'<adtcore:packageRef adtcore:name="ZDEMO"/>'
             f'<srvb:services srvb:name="ZUI_X_O4"><srvb:content '
             f'srvb:version="0001"><srvb:serviceDefinition '
             f'adtcore:name="ZUI_X"/></srvb:content></srvb:services>'
@@ -459,7 +459,7 @@ def _contracts(*specs):
 def test_cloud_release_counts_only_c1_for_cloud_development():
     from adt_mcp.adt_client import cloud_release
     R, N = "RELEASED", "NOT_RELEASED"
-    # seen on VNEXT-080
+    # seen on a test tenant
     assert cloud_release(_contracts(("C0", R, False), ("C1", R, True))) == (True, "")
     assert cloud_release(_contracts(("C0", R, True), ("C1", N, False))) == (
         False, "C0: extend only")                       # C_SALESORDERMANAGE

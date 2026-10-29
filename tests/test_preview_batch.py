@@ -9,11 +9,11 @@ from adt_mcp.preview_batch import (clean_cell, data_preview_batch,
 from adt_mcp.registry import System
 
 NOW = dt.datetime(2026, 10, 1, 10, 15)
-EXPIRED = "Error: session expired for system 'VNEXT' — refresh cookies and retry"
+EXPIRED = "Error: session expired for system 'DEV-100' — refresh cookies and retry"
 
 
 def _system():
-    return System(name="VNEXT", url="https://h.example", client="080",
+    return System(name="DEV-100", url="https://h.example", client="080",
                   language="EN", auth="basic", username="u", password="p",
                   cookie_file=None, cookie_string=None)
 
@@ -53,7 +53,7 @@ def test_writes_evidence_file_in_skill_format(tmp_path):
                                 "out": "1-1/01.txt"}])
     f = tmp_path / "ev" / "1-1" / "01.txt"
     assert f.read_bytes().decode("utf-8") == (
-        "[data_preview] system VNEXT | 2026-10-01 10:15\n"
+        "[data_preview] system DEV-100 | 2026-10-01 10:15\n"
         f"{SQL1}\n"
         "A\tB\n"
         "0000004736\t\n"
@@ -245,7 +245,7 @@ def test_server_lists_the_tool_in_core_mode(tmp_path, monkeypatch):
 
 def test_total_rows_ignores_sap_total_for_count_and_short_results():
     from adt_mcp.preview_batch import total_rows
-    count = _rows(["COUNT"], [["209 "]], total=209)   # as VNEXT answers
+    count = _rows(["COUNT"], [["209 "]], total=209)   # as a test tenant answers
     assert total_rows("SELECT COUNT(*) FROM t", 1, count) == 1
     assert total_rows("select count( * ) from t", 5, count) == 1
     grouped = _rows(["A", "COUNT"], [["x", "1"]], total=7)

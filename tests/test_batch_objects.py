@@ -8,7 +8,7 @@ from adt_mcp.registry import System
 
 
 def _system():
-    return System(name="VNEXT", url="https://h.example", client="080",
+    return System(name="DEV-100", url="https://h.example", client="080",
                   language="EN", auth="basic", username="u", password="p",
                   cookie_file=None, cookie_string=None)
 

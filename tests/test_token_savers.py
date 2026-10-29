@@ -9,7 +9,7 @@ from adt_mcp.registry import System
 
 
 def _system():
-    return System(name="VNEXT", url="https://h.example", client="080",
+    return System(name="DEV-100", url="https://h.example", client="080",
                   language="EN", auth="basic", username="u", password="p",
                   cookie_file=None, cookie_string=None)
 
@@ -368,7 +368,7 @@ def test_to_file_writes_a_sidecar_with_hashes(tmp_path):
     main = tmp_path / "ZCL_SEND.clas.abap"
     out = adt.save_source(_system(), "CLAS", "ZCL_SEND", str(main))
     side = json.loads((tmp_path / "ZCL_SEND.clas.abap.json").read_text("utf-8"))
-    assert side["system"] == "VNEXT" and side["name"] == "ZCL_SEND"
+    assert side["system"] == "DEV-100" and side["name"] == "ZCL_SEND"
     files = {f["role"]: f for f in side["files"]}
     assert files["main"]["file"] == "ZCL_SEND.clas.abap"
     assert files["main"]["sap_hash"] == source_hash(CLASS_SRC)
@@ -403,7 +403,7 @@ def test_sidecar_of_another_object_deletes_nothing(tmp_path):
     tc = tmp_path / "ZCL_SEND.testclasses.abap"
     tc.write_text("x", encoding="utf-8")
     (tmp_path / "ZCL_SEND.clas.abap.json").write_text(json.dumps({
-        "system": "VNEXT", "object_type": "CLAS", "name": "ZCL_OTHER",
+        "system": "DEV-100", "object_type": "CLAS", "name": "ZCL_OTHER",
         "files": [{"file": "ZCL_SEND.testclasses.abap"}]}), encoding="utf-8")
     _client(_meta_handler({"testclasses": EMPTY_INCLUDE})).save_source(
         _system(), "CLAS", "ZCL_SEND", str(tmp_path / "ZCL_SEND.clas.abap"))
