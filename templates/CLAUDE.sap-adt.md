@@ -5,14 +5,18 @@
 
 ## 1. Bối cảnh
 
-- System: `<VNEXT-080>` (tên trong `list_systems`). **Chỉ làm trên system này.**
+- System: `<DEV-100>` (tên trong `list_systems`). **Chỉ làm trên system này.**
 - Loại: `<S/4HANA Cloud Public — ABAP Cloud / on-premise>`
-- Package làm việc: `<ZVNEXT_003>` — transport: `<PKOK900294>` (`list_transports`)
-- Object được phép sửa: `<ZCL_MF901_*, ZBP_I_MF901_*>`; ngoài danh sách này: chỉ đọc.
-- Case folder (cho `push_local`): `<C:\case\MF901\>`
+- Package làm việc: `<ZDEMO>` — transport: `<DEVK900123>` (`list_transports`)
+- Object được phép sửa: `<ZCL_DEMO_*, ZBP_I_DEMO_*>`; ngoài danh sách này: chỉ đọc.
+- Case folder (cho `push_local`): `<C:\case\DEMO\>`
 - Object test (nếu cần tạo): tên bắt đầu `<ZMCP_TEST_>`, ghi lại để người dùng xoá.
 - Dữ liệu thật trên tenant: `<có job interface gửi ACMS, Activate tạo PO thật…>`
-- Message class / log của dự án: `<ZRAP_COM_99>`
+- Message class / log của dự án: `<ZDEMO_MSG>`
+
+Cách dùng từng tool (khi nào dùng, tham số, bẫy) nằm trong skill
+`sap-adt-<tool>` (thư mục `.claude/skills/` của repo adt-mcp, copy vào
+`.claude/skills/` của project). File này chỉ giữ bối cảnh dự án và quy tắc.
 
 ## 2. Quy tắc an toàn (bắt buộc)
 
@@ -21,7 +25,8 @@
    - ghi code: `create_object`, `update_source`, `update_class_include`,
      `activate`, `push_local` (`sync`/`activate`/`deploy`/`accept_sap`),
      `clone_package(dry_run=False)`, `create_transport`,
-     `publish_service_binding`;
+     `publish_service_binding`, `quick_fix(apply=…)`;
+   - xoá: `delete_object` (không hoàn tác được);
    - chạy code: `run_class`, `run_http` khác GET;
    - bật trace: `trace_start`, `sql_trace(on)`.
 2. `run_http` **chỉ GET** khi chưa được cho phép. POST/PUT/PATCH/`Activate`
@@ -35,8 +40,9 @@
    `create_object` thiếu `transport` thì dừng, không tạo gì, và liệt kê các
    request mở dùng được. Không tạo object trong `$TMP` trên Cloud (lỗi
    `S_ABPLNGVS`).
-5. Không có tool xoá. Cái gì đã tạo (kể cả service đã publish) thì báo lại để
-   người dùng xoá trong Eclipse.
+5. `delete_object` chỉ dùng khi người dùng yêu cầu xoá đích danh và system
+   bật `allow_delete`. Cái gì đã tạo (kể cả service đã publish) thì báo lại
+   để người dùng quyết định xoá.
 6. Debug giữ request thật đang chạy: listen vừa đủ, `debug_detach` sớm.
    `debug_break_on` bắt **mọi** request của user (kể cả Eclipse, Fiori, code
    SAP): listen ngắn, `debug_clear_breakpoints` ngay sau.
@@ -94,6 +100,7 @@
 - `find_references` — where-used; `line`+`column` cho một symbol; `snippets=True` trả dòng code.
 - `find_definition` — khai báo + signature của tên tại `line` + `symbol`; `implementation=True` ra khối METHOD.
 - `cds_dependencies` — CDS đọc từ đâu (FROM/JOIN/ASSOCIATION); `tree=True` ra cả cây SQL tới bảng (không có association).
+- `annotation_chain` — annotation đang có hiệu lực trên CDS entity hoặc một field (`element`), kèm object nguồn (DDLS/DDLX/DTEL); dùng khi sửa annotation mà UI Fiori không đổi.
 - `get_context` — source + phụ thuộc đã nén (CDS, BDEF, superclass/interface).
 - `api_release_state` — object có dùng được trong code ABAP Cloud không (chỉ C1 + cloud; C0 = chỉ extend), và object thay thế.
 
@@ -136,13 +143,15 @@
 - `create_transport` **[hỏi]** — tạo workbench request mới.
 
 **Ghi lên SAP** (tất cả **[hỏi]**)
-- `create_object` — tạo object; Cloud: luôn có `transport`, không `$TMP`. Thiếu `transport` mà package cần thì tool dừng và liệt kê request.
+- `create_object` — tạo object; Cloud: luôn có `transport`, không `$TMP`. Thiếu `transport` mà package cần thì tool dừng và liệt kê request. Behavior pool: CLAS + `behavior_definition=<BDEF>` (SAP sinh sẵn handler đủ method), rồi `activate`. Object JSON (SAJC/SAJT job, APLO app log, NROB number range, EVTB, CHDO, SMBC, SMTG…): `creation_properties` = field của wizard (SAJC: `className`), nội dung đọc/sửa bằng `get_source` / `update_source`. CDS ngoài DDLS: DRTY (type), DSFD (scalar function), DRAS (aspect), DTEB (entity buffer). Domain (DOMA) và data element (DTEL): `source` là XML của object (domain: kiểu, độ dài, conversion exit, fixed value, value table; DTEL: domain hoặc kiểu có sẵn, 4 label); đọc/sửa bằng `get_source` / `update_source`, mỗi lần ghi thay cả object. Hai object cần nhau (custom entity + class query, table function + class AMDP): tạo cả hai **không** `source`, `update_source(activate=False)` từng cái, rồi `activate(objects=[cả hai])`. Trong case folder: `push_local` với `"activate_together": true` trên từng object của nhóm (cùng phase).
 - `publish_service_binding` — publish SRVB OData V2/V4 (nút Publish của Eclipse), `unpublish=True` để unpublish; mỗi lần ~2 phút, trả URL service; đã ở trạng thái đó thì không làm gì.
 - `update_source` — ghi đè source rồi activate (`activate=False` để activate sau).
 - `update_class_include` — ghi một include của class (RAP: `implementations`).
 - `activate` — activate một hoặc nhiều object (`objects=[…]` cho object phụ thuộc nhau).
 - `push_local` — đẩy case folder: `status` / `check` chỉ đọc SAP; `sync` / `activate` / `deploy` / `accept_sap` **[hỏi]**.
 - `clone_package` — `dry_run=True` chỉ in kế hoạch; `dry_run=False` **[hỏi]**.
+- `quick_fix` — quick fix của SAP (Ctrl+1) tại một dòng source đã lưu; không `apply` = liệt kê, `apply=N` ghi + activate. Dùng sau khi thêm determination/validation/action vào BDEF để SAP sinh method vào behavior pool.
+- `delete_object` — xoá object, không hoàn tác được; cần thêm `allow_delete`. SAP còn thấy object được dùng thì từ chối và không xoá gì. Xoá bộ RAP từ ngoài vào: SRVB → SRVD → DDLX/BDEF → DDLS.
 
 **Debug và chạy code** (cần `allow_debug`)
 - `debug_set_breakpoint` — breakpoint theo `line` hoặc `statement=`; `include=`, `condition=`.
@@ -178,7 +187,7 @@ chiếu → sinh/sửa file → `push_local(mode="check")` → (hỏi) →
 `push_local(mode="deploy", phase=…)` theo từng phase.
 
 **Tạo service OData** (hỏi trước mỗi bước ghi): `create_object` SRVD →
-`create_object` SRVB (`service_definition=…`, `binding_version="V4"`) →
+`create_object` SRVB (`service_definition=…`, `binding_version="V4"`, Web API thêm `binding_category="WEB_API"`) →
 `publish_service_binding` (~2 phút) → đợi ~1 phút → `run_http` GET
 `<service URL>$metadata` để kiểm tra (403 UCON ngay sau publish là bình thường).
 
@@ -197,7 +206,7 @@ phải hỏi) → `debug_attach` → `debug_stack` / `debug_variables` /
 `debug_step` → `debug_detach` → `debug_clear_breakpoints`.
 
 **Debug job class**: `get_job_catalog(class)` → `run_http` GET
-`/sap/bc/http/sap/zsrv_adt_plugin_exec_jobclass?classname=…` (breakpoint trên
+`<path của job-runner service, nếu system có>?classname=…` (breakpoint trên
 GET là đủ chứng minh) → POST chỉ khi được cho phép.
 
 **Trước khi transport**: `syntax_check` → `run_unit_tests` → `run_atc`
@@ -220,7 +229,7 @@ GET là đủ chứng minh) → POST chỉ khi được cho phép.
   hay khớp nhầm dòng `METHODS` ở phần DEFINITION.
 - RAP handler: breakpoint ở `/source/main` của behavior pool không bao giờ
   dừng; phải dùng `include="implementations"`.
-- `run_atc` cho package lớn có thể quá `timeout` (package `ZVNEXT_003` > 300s).
+- `run_atc` cho package lớn có thể quá `timeout` (đo trên một tenant test: > 300s).
 - `list_transports` cần cấu hình tìm kiếm Transport Organizer (Eclipse tạo khi
   mở view lần đầu).
 - `run_http(api=True)` trả 401 → sai `api_username`/`api_password`.

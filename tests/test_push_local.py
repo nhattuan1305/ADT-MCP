@@ -198,7 +198,7 @@ class FakeADT:
 
     def create_object(self, system, ot, name, package, description="",
                       source=None, transport=None, service_definition=None,
-                      binding_version="V2"):
+                      binding_version="V2", binding_category="UI"):
         self.calls.append(("create", ot, name, package, transport, source))
         self.packages[(ot, name)] = package
         if ot != "SRVB":

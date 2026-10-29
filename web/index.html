@@ -265,6 +265,7 @@ fieldset { border: none; margin: 0; padding: 0; min-width: 0; }
 .risk { display: none; align-items: flex-start; gap: 6px; margin-top: 6px; font-size: 12.5px; font-weight: 550; }
 .risk .i { width: 14px; height: 14px; margin-top: 2px; }
 .risk-on .risk { display: flex; }
+#r-delete:not(.risk-on) .risk { display: none; }
 .write .risk { color: var(--warn); }
 .debug .risk { color: var(--debug); }
 
@@ -427,6 +428,14 @@ fieldset { border: none; margin: 0; padding: 0; min-width: 0; }
             <div class="chips" id="e-objects" data-placeholder="Không giới hạn"></div>
             <span class="help">Ví dụ <code>ZCL_FOO*</code>. Để trống = không giới hạn object.</span>
           </div>
+          <div class="switch-row" id="r-delete">
+            <span class="switch write"><input type="checkbox" role="switch" id="e-allow-delete" aria-describedby="e-delete-desc"><span class="track"></span></span>
+            <div class="switch-text">
+              <label for="e-allow-delete">Cho phép agent xoá object</label>
+              <p id="e-delete-desc">Dùng <code class="mono">delete_object</code>. Chỉ có tác dụng khi đã bật ghi code, và vẫn theo giới hạn package / object ở trên.</p>
+              <div class="risk"><span data-icon="warn"></span><span>Xoá không hoàn tác được từ tool. SAP tự chặn object còn đang được dùng.</span></div>
+            </div>
+          </div>
         </div>
       </fieldset>
 
@@ -513,7 +522,7 @@ fieldset { border: none; margin: 0; padding: 0; min-width: 0; }
         <div class="grid2">
           <div class="field">
             <label for="a-name">Name <span class="req" aria-hidden="true">*</span></label>
-            <input class="input mono" id="a-name" required placeholder="MTC-100" autocomplete="off" spellcheck="false" aria-describedby="a-name-help">
+            <input class="input mono" id="a-name" required placeholder="DEV-100" autocomplete="off" spellcheck="false" aria-describedby="a-name-help">
             <span class="help" id="a-name-help">ID duy nhất, không đổi được sau này.</span>
             <span class="ferr" id="a-name-err" hidden></span>
           </div>
@@ -755,6 +764,7 @@ function renderSummary() {
   el.replaceChildren(
     item(s.length, 'system'),
     item(n(x => x.allow_write), 'bật write'),
+    item(n(x => x.allow_write && x.allow_delete), 'bật delete'),
     item(n(x => x.allow_debug), 'bật debug'),
     item(n(hasApi), 'có API'),
   );
@@ -809,6 +819,7 @@ function renderRow(s) {
     h('span', { class: 'sys-name', text: name }),
     badge('', isCookie ? 'chrome' : 'lock', s.auth || 'cookie', 'Cách xác thực'),
     s.allow_write ? badge('write', 'pen', 'write', 'Agent được phép ghi code') : null,
+    s.allow_write && s.allow_delete ? badge('write', 'warn', 'delete', 'Agent được phép xoá object') : null,
     s.allow_debug ? badge('debug', 'bug', 'debug', 'Agent được phép debug / chạy code') : null,
     hasApi(s) ? badge('api', 'api', 'api', 'Đã cấu hình API (SOAP/OData)') : null,
   );
@@ -996,9 +1007,11 @@ function pwTag(tagEl, input, saved) {
 function syncRisk() {
   $('#g-write').classList.toggle('risk-on', $('#e-allow-write').checked);
   $('#g-debug').classList.toggle('risk-on', $('#e-allow-debug').checked);
+  $('#r-delete').classList.toggle('risk-on', $('#e-allow-delete').checked);
 }
 $('#e-allow-write').addEventListener('change', syncRisk);
 $('#e-allow-debug').addEventListener('change', syncRisk);
+$('#e-allow-delete').addEventListener('change', syncRisk);
 
 function openEdit(name) {
   const s = findSys(name);
@@ -1015,6 +1028,7 @@ function openEdit(name) {
   $('#e-allow-write').checked = !!s.allow_write;
   chipsPackages.set(toList(s.write_packages));
   chipsObjects.set(toList(s.write_objects));
+  $('#e-allow-delete').checked = !!s.allow_delete;
   $('#e-allow-debug').checked = !!s.allow_debug;
   $('#e-debug-timeout').value = s.debug_timeout ?? 600;
   $('#e-debug-listen').value = s.debug_listen_seconds ?? 120;
@@ -1081,6 +1095,7 @@ $('#editForm').addEventListener('submit', async e => {
     allow_write: $('#e-allow-write').checked,
     write_packages: chipsPackages.get().join(','),
     write_objects: chipsObjects.get().join(','),
+    allow_delete: $('#e-allow-delete').checked,
     allow_debug: $('#e-allow-debug').checked,
     debug_timeout: parseInt(dt, 10),
     debug_listen_seconds: parseInt(dl, 10),

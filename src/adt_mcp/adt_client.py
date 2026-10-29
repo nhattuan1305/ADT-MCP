@@ -78,6 +78,10 @@ OBJECT_PATHS = {
     "STRU": "/sap/bc/adt/ddic/structures/{name}/source/main",
     "DDLX": "/sap/bc/adt/ddic/ddlx/sources/{name}/source/main",
     "DCLS": "/sap/bc/adt/acm/dcl/sources/{name}/source/main",
+    "DRTY": "/sap/bc/adt/ddic/drty/sources/{name}/source/main",
+    "DSFD": "/sap/bc/adt/ddic/dsfd/sources/{name}/source/main",
+    "DRAS": "/sap/bc/adt/ddic/dras/sources/{name}/source/main",
+    "DTEB": "/sap/bc/adt/ddic/dteb/sources/{name}/source/main",
 }
 
 # Accept aliases for object types
@@ -108,7 +112,7 @@ def rewrite_references(source: str, rename_map: dict[str, str]) -> str:
 
 # Creation order by dependency (DOMA->...->SRVB). Activation is batched at the
 # end so order within a group (e.g. multiple DDLS) need not be perfect.
-CLONE_ORDER = ["DOMA", "DTEL", "PROG", "TABL", "DDLS", "DDLX", "DCLS",
+CLONE_ORDER = ["DOMA", "DTEL", "PROG", "STRU", "TABL", "DDLS", "DDLX", "DCLS",
                "INTF", "CLAS", "BDEF", "SRVD", "SRVB"]
 
 # Types that can only be created as a shell (content not copied) -> skip in v1.
@@ -117,6 +121,8 @@ SKIP_CLONE_TYPES = {"DTEL", "DOMA"}
 
 def clone_short_type(node_type: str) -> str:
     """nodestructure OBJECT_TYPE ('DDLS/DF') -> CREATE_TYPES key ('DDLS')."""
+    if (node_type or "").upper() == "TABL/DS":   # a structure, not a table
+        return "STRU"
     return (node_type or "").split("/")[0].upper()
 
 
@@ -134,19 +140,24 @@ def object_root_path(object_type: str, name: str,
                      function_group: str | None = None) -> str:
     """ADT object root path (no /source/main, no host), for lock/unlock/activate."""
     ot = OBJECT_TYPE_ALIASES.get(object_type.upper(), object_type.upper())
+    # Namespaced names (/DMO/X) must travel as %2fDMO%2fX in the path.
+    up, low = quote(name.upper(), safe=""), quote(name.lower(), safe="")
     if ot == "FUGR":
         if not function_group:
             raise ValueError("FUGR requires function_group")
-        return (f"/sap/bc/adt/functions/groups/{function_group.upper()}"
-                f"/fmodules/{name.upper()}")
+        return (f"/sap/bc/adt/functions/groups/"
+                f"{quote(function_group.upper(), safe='')}/fmodules/{up}")
     if ot == "SRVB":
-        return f"/sap/bc/adt/businessservices/bindings/{name.upper()}"
+        # Lowercase like SAP's own uri: deletion silently ignores an uppercase one.
+        return f"/sap/bc/adt/businessservices/bindings/{low}"
     if ot == "MSAG":
-        return f"/sap/bc/adt/messageclass/{name.lower()}"
+        return f"/sap/bc/adt/messageclass/{low}"
+    if ot in ("DTEL", "DOMA"):
+        return f"{CREATE_TYPES[ot][0]}/{low}"
     if ot not in OBJECT_PATHS:
         raise ValueError(f"invalid object_type {object_type!r}")
     return OBJECT_PATHS[ot].format(
-        name=name.upper(), group=(function_group or "").upper()
+        name=up, group=quote((function_group or "").upper(), safe="")
     ).rsplit("/source/main", 1)[0]
 
 
@@ -1303,6 +1314,138 @@ def parse_service_binding(data: bytes) -> dict:
     return out
 
 
+# ADT deletion API, the one Eclipse's Delete uses: no lock needed, and it
+# answers 200 with a per-object verdict plus SAP's own reasons.
+DELETION_NS = ('xmlns:del="http://www.sap.com/adt/deletion" '
+               'xmlns:adtcore="http://www.sap.com/adt/core"')
+DELETION_TYPES = {
+    "check": ("checkRequest",
+              "application/vnd.sap.adt.deletion.check.request.v1+xml"),
+    "delete": ("deletionRequest",
+               "application/vnd.sap.adt.deletion.request.v1+xml"),
+}
+
+
+def parse_deletion(data: bytes) -> dict | None:
+    """First del:object of a deletion check/delete answer -> {ok, strong,
+    weak, transport, messages[(type, text)]}, or None when there is none."""
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return None
+    for el in root.iter():
+        if _localname(el.tag) != "object":
+            continue
+        a = {_localname(k): v for k, v in el.attrib.items()}
+        messages = [({_localname(k): v for k, v in m.attrib.items()}
+                     .get("type", ""), "".join(m.itertext()).strip())
+                    for m in el.iter() if _localname(m.tag) == "message"]
+        return {
+            "ok": (a.get("isDeletable") or a.get("isDeleted")) == "true",
+            "strong": int(a.get("externalStrongReferences") or 0),
+            "weak": int(a.get("externalWeakReferences") or 0),
+            "transport": next((t.text.strip() for t in el.iter()
+                               if _localname(t.tag) == "trkorr"
+                               and (t.text or "").strip()), ""),
+            "messages": [(t, text) for t, text in messages if text],
+        }
+    return None
+
+
+def parse_annotation_chain(data: bytes) -> list[dict]:
+    """ddlx/annotation/chain -> [{name, value, source, element, active}], in
+    SAP's order. active=False: the value is overridden (e.g. a data element
+    label replaced by the CDS or a metadata extension)."""
+    out = []
+    for el in ET.fromstring(data).iter():
+        if _localname(el.tag) != "elementInfo":
+            continue
+        a = {_localname(k): v for k, v in el.attrib.items()}
+        if not a.get("name"):
+            continue  # the outer wrapper
+        p = {}
+        for e in el.iter():
+            if _localname(e.tag) == "entry":
+                key = {_localname(k): v for k, v in e.attrib.items()}.get("key")
+                p[key] = (e.text or "").strip()
+        out.append({
+            "name": a["name"],
+            "value": p.get("ANNOTATION_VALUE", ""),
+            "source": " ".join(x for x in (p.get("SOURCE_TYPE", "").split("/")[0],
+                                           p.get("SOURCE_NAME", "")) if x),
+            "element": p.get("ELEMENT", ""),
+            "active": p.get("IS_ACTIVE") == "X",
+        })
+    return out
+
+
+def parse_quickfix_proposals(data: bytes) -> list[dict]:
+    """quickfixes/evaluation -> [{uri, type, name, description, user_content}].
+    uri is where the proposal is POSTed to get its edits."""
+    out = []
+    for res in ET.fromstring(data).iter():
+        if _localname(res.tag) != "evaluationResult":
+            continue
+        ref, uc = {}, ""
+        for el in res:
+            if _localname(el.tag) == "objectReference":
+                ref = {_localname(k): v for k, v in el.attrib.items()}
+            elif _localname(el.tag) == "userContent":
+                uc = el.text or ""
+        out.append({"uri": ref.get("uri", ""), "type": ref.get("type", ""),
+                    "name": ref.get("name", ""),
+                    "description": " ".join(re.sub(
+                        r"<[^>]+>", " ", ref.get("description", "")).split()),
+                    "user_content": uc})
+    return out
+
+
+_POS = re.compile(r"#start=(\d+),(\d+)(?:;end=(\d+),(\d+))?$")
+
+
+def parse_quickfix_deltas(data: bytes) -> list[dict]:
+    """quick fix proposal result -> [{uri, start, end, content, name}]: the
+    text that replaces start..end (end None = insert) in the source at uri.
+    Lines count from 1, columns from 0, end exclusive (read on VNEXT)."""
+    out = []
+    for unit in ET.fromstring(data).iter():
+        if _localname(unit.tag) != "unit":
+            continue
+        content, ref = "", {}
+        for el in unit:
+            if _localname(el.tag) == "content":
+                content = (el.text or "").replace("\r\n", "\n")
+            elif _localname(el.tag) == "objectReference":
+                ref = {_localname(k): v for k, v in el.attrib.items()}
+        uri = ref.get("uri", "")
+        m = _POS.search(uri)
+        if not m:
+            continue
+        out.append({"uri": uri[:m.start()],
+                    "start": (int(m[1]), int(m[2])),
+                    "end": (int(m[3]), int(m[4])) if m[3] else None,
+                    "content": content, "name": ref.get("name", "")})
+    return out
+
+
+def apply_text_deltas(text: str, deltas: list[dict]) -> str:
+    """Apply quick fix deltas (all for this text), last position first so the
+    earlier positions stay valid."""
+    lines = text.split("\n")
+
+    def offset(pos):
+        line, col = pos
+        if not 1 <= line <= len(lines) + 1:
+            raise ValueError(f"position {line},{col} is outside the source")
+        return sum(len(x) + 1 for x in lines[:line - 1]) + col
+
+    spans = sorted(((offset(d["start"]), offset(d["end"] or d["start"]),
+                     d["content"]) for d in deltas), reverse=True)
+    for start, end, content in spans:
+        text = text[:start] + content + text[end:]
+    return text
+
+
 def parse_dependency_graph(data: bytes) -> dict | None:
     """ddl/dependencies/graphdata -> nested {name, type, relation, children}."""
     try:
@@ -1633,14 +1776,15 @@ def revision_url(object_type: str, name: str,
                  function_group: str | None = None,
                  include: str | None = None) -> str:
     ot = OBJECT_TYPE_ALIASES.get(object_type.upper(), object_type.upper())
-    n = name.upper()
+    n = quote(name.upper(), safe="")
     if ot == "CLAS":
         return (f"/sap/bc/adt/oo/classes/{n}/includes/"
                 f"{(include or 'main').lower()}/versions")
     if ot in ("FUGR", "FUNC"):
         if not function_group:
             raise ValueError("function_group required for function revisions")
-        return (f"/sap/bc/adt/functions/groups/{function_group.upper()}"
+        return (f"/sap/bc/adt/functions/groups/"
+                f"{quote(function_group.upper(), safe='')}"
                 f"/fmodules/{n}/source/main/versions")
     if ot in REVISION_PATHS:
         return REVISION_PATHS[ot].format(name=n)
@@ -1930,18 +2074,116 @@ CREATE_TYPES = {
     "TABL": ("/sap/bc/adt/ddic/tables", "blue:blueSource",
              'xmlns:blue="http://www.sap.com/wbobj/blue"',
              "TABL/DT", "application/vnd.sap.adt.tables.v2+xml", True),
-    # DCLS = access control (CDS DCL source). DTEL/DOMA are property objects,
-    # not source-based — create the shell only (source_capable=False).
+    "STRU": ("/sap/bc/adt/ddic/structures", "blue:blueSource",
+             'xmlns:blue="http://www.sap.com/wbobj/blue"',
+             "TABL/DS", "application/vnd.sap.adt.structures.v2+xml", True),
+    # CDS type (simple / enum), scalar function, aspect, entity buffer: root
+    # element and adtcore:type read from existing objects on VNEXT.
+    "DRTY": ("/sap/bc/adt/ddic/drty/sources", "blue:blueSource",
+             'xmlns:blue="http://www.sap.com/wbobj/blue"',
+             "DRTY/STY", "application/vnd.sap.adt.blues.v1+xml", True),
+    "DSFD": ("/sap/bc/adt/ddic/dsfd/sources", "blue:blueSource",
+             'xmlns:blue="http://www.sap.com/wbobj/blue"',
+             "DSFD/SCF", "application/vnd.sap.adt.blues.v1+xml", True),
+    "DRAS": ("/sap/bc/adt/ddic/dras/sources", "blue:blueSource",
+             'xmlns:blue="http://www.sap.com/wbobj/blue"',
+             "DRAS/RAS", "application/vnd.sap.adt.blues.v1+xml", True),
+    "DTEB": ("/sap/bc/adt/ddic/dteb/sources", "dteb:dtebSource",
+             'xmlns:dteb="http://www.sap.com/adt/ddic/dtebsources"',
+             "DTEB/DF", "application/vnd.sap.adt.ddic.dteb.v1+xml", True),
+    # DCLS = access control (CDS DCL source). DTEL/DOMA are property objects
+    # whose "source" is their XML document (XML_DOC_TYPES).
     "DCLS": ("/sap/bc/adt/acm/dcl/sources", "dcl:dclSource",
              'xmlns:dcl="http://www.sap.com/adt/acm/dclsources"',
              "DCLS/DL", "application/*", True),
     "DTEL": ("/sap/bc/adt/ddic/dataelements", "blue:wbobj",
              'xmlns:blue="http://www.sap.com/wbobj/dictionary/dtel"',
-             "DTEL/DE", "application/*", False),
+             "DTEL/DE", "application/*", True),
     "DOMA": ("/sap/bc/adt/ddic/domains", "domain:domain",
              'xmlns:domain="http://www.sap.com/dictionary/domain"',
-             "DOMA/DD", "application/*", False),
+             "DOMA/DD", "application/*", True),
 }
+
+# Property objects read and written as one XML document at the object's own
+# URL (no /source/main), like Eclipse's domain editor (traced on VNEXT).
+XML_DOC_TYPES = {"DOMA": "application/vnd.sap.adt.domains.v2+xml",
+                 "DTEL": "application/vnd.sap.adt.dataelements.v2+xml"}
+
+
+def with_text_language(xml: str, language: str) -> str:
+    """Add adtcore:masterLanguage / adtcore:language to the root element when
+    missing: without masterLanguage SAP saves a domain but silently drops its
+    fixed-value texts (seen on VNEXT); data element labels are texts too."""
+    m = re.search(r"<(?![?!])[^>]*?(?=/?>)", xml)
+    if not m:
+        return xml
+    root = m.group(0)
+    extra = "".join(f' adtcore:{a}="{language}"'
+                    for a in ("masterLanguage", "language")
+                    if f"adtcore:{a}=" not in root)
+    return xml[:m.end()] + extra + xml[m.end():]
+
+# Server-driven (form) objects: their source is JSON. Created like a blue
+# source, with the creation wizard's fields as additionalCreationProperties
+# (traced from Eclipse for SAJC). type -> (collection, adtcore:type, blues
+# version), from the VNEXT discovery: every collection with a $schema whose
+# accept is a blues type. adtcore:type comes from the discovery category term;
+# only SAJC is confirmed against a created object.
+SDF_TYPES = {
+    "AIFD": ("/sap/bc/adt/aif/aifdtyp", "AIFD/TYP", "v1"),  # Deployment Scenario
+    "AIFI": ("/sap/bc/adt/aif/aifityp", "AIFI/TYP", "v2"),  # Application Interface
+    "AIFN": ("/sap/bc/adt/aif/aifntyp", "AIFN/TYP", "v2"),  # Namespace
+    "AIFR": ("/sap/bc/adt/aif/aifrtyp", "AIFR/TYP", "v2"),  # Recipient
+    "AOBJ": ("/sap/bc/adt/archivingobjects/objects", "AOBJ/TYP", "v1"),  # Archiving Object
+    "APLO": ("/sap/bc/adt/applicationlog/objects", "APLO/TYP", "v1"),  # Application Log Object
+    "BGQC": ("/sap/bc/adt/bgqc/bgprocessingcontexts", "BGQC/TYP", "v1"),  # Background Processing Context
+    "CDBO": ("/sap/bc/adt/databrowser/objects", "CDBO", "v2"),  # Customer Data Browser Object
+    "CFDF": ("/sap/bc/adt/customfields/objects", "CFDF/FLD", "v1"),  # Custom Field
+    "CHDO": ("/sap/bc/adt/changedocuments/objects", "CHDO/CHD", "v1"),  # Change Document Object
+    "COTA": ("/sap/bc/adt/conn/commtargets", "COTA/TYP", "v1"),  # Communication Target
+    "CSNM": ("/sap/bc/adt/csn/csnm", "CSNM/TYP", "v1"),  # Core Schema Notation Model
+    "DESD": ("/sap/bc/adt/ddic/desd", "DESD/TYP", "v1"),  # Logical External Schema
+    "DOBJ": ("/sap/bc/adt/destructionobjects/objects", "DOBJ/DST", "v2"),  # Data Destruction Object
+    "DSFI": ("/sap/bc/adt/ddic/dsfi", "DSFI/SFI", "v2"),  # Scalar Function Implementation Reference
+    "EEEC": ("/sap/bc/adt/businessservices/eeecevc", "EEEC/EVC", "v2"),  # Event Consumption Model
+    "EVTB": ("/sap/bc/adt/businessservices/evtbevb", "EVTB/EVB", "v1"),  # Event Binding
+    "EVTO": ("/sap/bc/adt/businessservices/evtoevo", "EVTO/EVO", "v2"),  # Event Object
+    "GSMP": ("/sap/bc/adt/metricproviders", "GSMP", "v1"),  # Metric Provider
+    "ILMB": ("/sap/bc/adt/ilmobjects/objects", "ILMB/IRM", "v2"),  # ILM Object
+    "INTM": ("/sap/bc/adt/islm/intelligentmodel", "INTM/INM", "v2"),  # Intelligent Scenario Model
+    "INTS": ("/sap/bc/adt/islm/intelligentscenario", "INTS/INS", "v2"),  # Intelligent Scenario
+    "NONT": ("/sap/bc/adt/businessobjects/nontnot", "NONT/NOT", "v2"),  # SAP Object Node Type
+    "NROB": ("/sap/bc/adt/numberranges/objects", "NROB/NRO", "v1"),  # Number Range Object
+    "NTTA": ("/sap/bc/adt/notebasic/assignments", "NTTA/TYP", "v1"),  # Note Type Assignment
+    "NTTY": ("/sap/bc/adt/notebasic/notetypes", "NTTY/TYP", "v1"),  # Note Type
+    "PCFN": ("/sap/bc/adt/predefinedfields/objects", "PCFN/PCF", "v1"),  # Predefined Field Enabling
+    "RONT": ("/sap/bc/adt/businessobjects/rontrot", "RONT/ROT", "v2"),  # SAP Object Type
+    "RVBC": ("/sap/bc/adt/analytics/reviewbooklets", "RVBC/TYP", "v1"),  # Review Booklet
+    "SAIA": ("/sap/bc/adt/ideactions/objects", "SAIA/TYP", "v1"),  # IDE Action
+    "SAJC": ("/sap/bc/adt/applicationjob/catalogs", "SAJC", "v2"),  # Application Job Catalog Entry
+    "SAJT": ("/sap/bc/adt/applicationjob/templates", "SAJT", "v2"),  # Application Job Template
+    "SFPF": ("/sap/bc/adt/formobjects/sfpf5f", "SFPF/5F", "v1"),  # Form
+    "SIAD": ("/sap/bc/adt/aps/cloud/iam/siad", "SIAD", "v1"),  # Business Role Templ. – Launchpad Space Templ. Assignment
+    "SITO": ("/sap/bc/adt/sit/sitotyp", "SITO/TYP", "v2"),  # Situation Object
+    "SMBC": ("/sap/bc/adt/bct/smbctyp", "SMBC/TYP", "v1"),  # Business Configuration Maintenance Object
+    "SMTG": ("/sap/bc/adt/emailtemplates/templates", "SMTG", "v1"),  # Email Template
+    "SPRV": ("/sap/bc/adt/businessservices/servprovs", "SPRV/TYP", "v2"),  # SOAP Provider Model
+    "SUCO": ("/sap/bc/adt/aps/iam/suco", "SUCO/TYP", "v2"),  # Authorization Default Variant
+    "SUSI": ("/sap/bc/adt/aps/iam/susi", "SUSI/TYP", "v1"),  # Authorization Default (External)
+    "SWCR": ("/sap/bc/adt/swc/relations", "SWCR/TYP", "v2"),  # Software Component Relations
+    "TABL/DTI": ("/sap/bc/adt/ddic/db/indexes", "TABL/DTI", "v1"),  # Table Index
+    "TRAN": ("/sap/bc/adt/aps/iam/tran", "TRAN/T", "v2"),  # Transaction
+    "UIAD": ("/sap/bc/adt/fiori/uiad", "UIAD/TYP", "v2"),  # Launchpad App Descriptor Item
+    "UIPG": ("/sap/bc/adt/fiori/uipgtyp", "UIPG/TYP", "v2"),  # Launchpad Page Template
+    "UIST": ("/sap/bc/adt/fiori/uisttop", "UIST/TOP", "v2"),  # Launchpad Space Template
+    "XINX": ("/sap/bc/adt/ddic/extensionindexes", "XINX/DTX", "v1"),  # Extension Index
+}
+OBJECT_PATHS.update({t: f"{c}/{{name}}/source/main"
+                     for t, (c, _, _) in SDF_TYPES.items()})
+CREATE_TYPES.update({
+    t: (c, "blue:blueSource", 'xmlns:blue="http://www.sap.com/wbobj/blue"',
+        adt, f"application/vnd.sap.adt.blues.{v}+xml", True)
+    for t, (c, adt, v) in SDF_TYPES.items()})
 
 
 def build_creation_body(object_type: str, name: str, package: str,
@@ -1949,7 +2191,10 @@ def build_creation_body(object_type: str, name: str, package: str,
                         service_definition: str | None = None,
                         binding_version: str = "V2",
                         language: str = "EN",
-                        abap_language_version: str = "cloudDevelopment") -> str:
+                        abap_language_version: str = "cloudDevelopment",
+                        behavior_definition: str | None = None,
+                        binding_category: str = "0",
+                        creation_properties: dict | None = None) -> str:
     ot = object_type.upper()
     path, root, ns, adt_type, _ct, _sc = CREATE_TYPES[ot]
     name = name.upper()
@@ -1990,10 +2235,31 @@ def build_creation_body(object_type: str, name: str, package: str,
                 f'      <srvb:serviceDefinition adtcore:name='
                 f'"{(service_definition or "").upper()}"/>\n'
                 f'    </srvb:content>\n  </srvb:services>\n'
-                f'  <srvb:binding srvb:category="0" srvb:type="ODATA" '
+                f'  <srvb:binding srvb:category="{binding_category}" '
+                f'srvb:type="ODATA" '
                 f'srvb:version="{binding_version}">\n'
                 f'    <srvb:implementation adtcore:name=""/>\n'
                 f'  </srvb:binding>\n</{root}>')
+    if ot == "CLAS" and behavior_definition:
+        # A behavior pool, as Eclipse's quick fix on a BDEF creates it: SAP
+        # then generates the local handler/saver classes with every method
+        # the BDEF needs. Both markers read back from such a class on VNEXT.
+        return (head + ' class:category="behaviorPool">\n'
+                f'  <adtcore:packageRef adtcore:name="{package}"/>\n'
+                f'  <class:rootEntityRef adtcore:name='
+                f'"{behavior_definition.upper()}"/>\n</{root}>')
+    if ot in SDF_TYPES and creation_properties:
+        # The creation wizard's fields (SAJC: className), base64 JSON as
+        # Eclipse sends them; SAP builds the first version of the source.
+        props = base64.b64encode(json.dumps(creation_properties).encode(
+            "utf-8")).decode("ascii")
+        return (head + '>\n'
+                f'  <adtcore:packageRef adtcore:name="{package}"/>\n'
+                f'  <blue:additionalCreationProperties>\n'
+                f'    <adtcore:content adtcore:encoding="base64" '
+                f'adtcore:type="application/vnd.sap.adt.serverdriven.content'
+                f'.v1+json">{props}</adtcore:content>\n'
+                f'  </blue:additionalCreationProperties>\n</{root}>')
     return (head + '>\n'
             f'  <adtcore:packageRef adtcore:name="{package}"/>\n</{root}>')
 
@@ -2033,8 +2299,8 @@ class ADTClient:
         if ot == "FUGR" and not function_group:
             raise ValueError("FUGR requires function_group")
         path = OBJECT_PATHS[ot].format(
-            name=name.upper(),
-            group=(function_group or "").upper())
+            name=quote(name.upper(), safe=""),
+            group=quote((function_group or "").upper(), safe=""))
         return (f"{base_url(system.url)}{path}"
                 f"?sap-client={system.client}"
                 f"&sap-language={system.language}")
@@ -2141,7 +2407,8 @@ class ADTClient:
 
     def _post_once(self, system: System, url: str, accept: str, token: str,
                    body: bytes | None, content_type: str | None,
-                   timeout: float | None = None, method: str = "POST"):
+                   timeout: float | None = None, method: str = "POST",
+                   bare: bool = False):
         kwargs = self._auth_kwargs(system)
         headers = kwargs.pop("headers", {})
         headers["Accept"] = accept
@@ -2153,12 +2420,20 @@ class ADTClient:
             kwargs["content"] = body
         if timeout is not None:
             kwargs["timeout"] = timeout
-        return self._client.request(method, with_language(url, system),
-                                    headers=headers, **kwargs)
+        if bare:
+            # Some handlers break on any query string (a quick fix proposal
+            # dumps with a NULL reference): client and language go as headers.
+            headers["sap-client"] = system.client
+            if system.language:
+                headers["sap-language"] = system.language
+        else:
+            url = with_language(url, system)
+        return self._client.request(method, url, headers=headers, **kwargs)
 
     def _post(self, system: System, url: str, accept: str,
               body: bytes | None = None, content_type: str | None = None,
-              timeout: float | None = None, method: str = "POST"):
+              timeout: float | None = None, method: str = "POST",
+              bare: bool = False):
         """Low-level POST (or PUT/DELETE via method) with auth + accept +
         cached CSRF token.
 
@@ -2167,11 +2442,11 @@ class ADTClient:
         the client's default for this request only.
         """
         resp = self._post_once(system, url, accept, self._csrf_token(system),
-                               body, content_type, timeout, method)
+                               body, content_type, timeout, method, bare)
         if self._csrf_rejected(resp):
             resp = self._post_once(system, url, accept,
                                    self._csrf_token(system, force=True),
-                                   body, content_type, timeout, method)
+                                   body, content_type, timeout, method, bare)
         return resp
 
     @staticmethod
@@ -2227,12 +2502,20 @@ class ADTClient:
                    function_group: str | None = None) -> str:
         if object_type.upper() == "MSAG":
             return self.get_message_class(
-                system, f"/sap/bc/adt/messageclass/{name.lower()}")
+                system, object_root_path("MSAG", name))
+        xml = XML_DOC_TYPES.get(object_type.upper())
+        if xml:
+            url = (f"{self.object_root_url(system, object_type, name)}"
+                   f"?sap-client={system.client}&sap-language={system.language}")
+            return self._fetch_source(system, url, f"{object_type} {name}", xml)
         try:
             url = self.source_url(system, object_type, name, function_group)
         except ValueError as e:
             return f"Error: {e}"
-        return self._fetch_source(system, url, f"{object_type} {name}")
+        # A server-driven object's source is JSON; text/plain answers 406.
+        accept = ("application/json" if object_type.upper() in SDF_TYPES
+                  else "text/plain")
+        return self._fetch_source(system, url, f"{object_type} {name}", accept)
 
     def get_source_section(self, system: System, object_type: str,
                            name: str, section: str) -> str:
@@ -2449,7 +2732,7 @@ class ADTClient:
     def _include_source(self, system: System, class_name: str,
                         inc: str) -> str:
         url = (f"{base_url(system.url)}/sap/bc/adt/oo/classes/"
-               f"{class_name.upper()}/includes/{inc}"
+               f"{quote(class_name.upper(), safe='')}/includes/{inc}"
                f"?sap-client={system.client}&sap-language={system.language}")
         return self._fetch_source(system, url, f"{class_name} {inc}")
 
@@ -2857,7 +3140,8 @@ class ADTClient:
             return (f"Error: invalid include {include!r}; valid: "
                     f"{', '.join(sorted(CLASS_INCLUDES))}")
         try:
-            path = (f"/sap/bc/adt/oo/classes/{name.lower()}/includes/{inc}"
+            path = (f"/sap/bc/adt/oo/classes/{quote(name.lower(), safe='')}"
+                    f"/includes/{inc}"
                     if inc else f"{object_root_path(object_type, name, function_group)}"
                                 f"/source/main")
         except ValueError as e:
@@ -2953,6 +3237,53 @@ class ADTClient:
         if tree is None:
             return "Error: dependency graph not understood"
         return render_dependency_tree(tree)
+
+    def annotation_chain(self, system: System, entity: str, element: str = "",
+                         variant: str = "") -> str:
+        """Annotations in effect on a CDS entity (or one of its elements), each
+        with the object it comes from: the CDS itself, a metadata extension,
+        a data element... Overridden values are listed apart."""
+        q = f"entity={quote(entity.strip().upper(), safe='')}"
+        if element:
+            q += f"&element={quote(element.strip(), safe='')}"
+        if variant:
+            q += f"&variant={quote(variant.strip(), safe='')}"
+        url = (f"{base_url(system.url)}/sap/bc/adt/ddic/ddlx/annotation/chain"
+               f"?{q}&sap-client={system.client}")
+        try:
+            resp = self._get(system, url, "*/*")
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        if is_login_page(resp):
+            return (f"Error: session expired for system {system.name!r} "
+                    f"— refresh cookies and retry")
+        if resp.status_code != 200:
+            return f"Error: HTTP {resp.status_code}: {self._err_text(resp)}"
+        try:
+            items = parse_annotation_chain(resp.content)
+        except ET.ParseError:
+            return "Error: annotation chain not understood"
+        label = entity.strip().upper() + (f".{element.strip()}" if element else "")
+        if not items:
+            return (f"No annotations found for {label}. Check the entity and "
+                    f"element names (element as written in the CDS).")
+
+        def line(i):
+            return f"  {i['name']} = {i['value']}   [{i['source']}]"
+
+        active = list(dict.fromkeys(line(i) for i in items if i["active"]))
+        # SAP also lists a propagated value a second time as inactive (e.g. a
+        # data element label); only a value that differs is really overridden.
+        over = [x for x in dict.fromkeys(line(i) for i in items
+                                         if not i["active"])
+                if x not in active]
+        out = [f"Annotations in effect on {label} ([source object]):", *active]
+        if over:
+            out += ["Overridden (not in effect):", *over]
+        if not element:
+            out.append("Entity-level only; pass element=<field> for a field's "
+                       "annotations.")
+        return "\n".join(out)
 
     # --- Syntax check (ABAP check run) ---
 
@@ -3172,8 +3503,10 @@ class ADTClient:
         lines = [f"{ot} {info['name'] or name.upper()}{desc}",
                  f"package:  {info['package'] or '(none)'}",
                  f"status:   {state}",
-                 f"changed:  {local_time(info['changed_at'])} by "
-                 f"{who(info['changed_by'])}",
+                 # SAP sends no changedAt/By for an object never edited.
+                 (f"changed:  {local_time(info['changed_at'])} by "
+                  f"{who(info['changed_by'])}" if info["changed_at"]
+                  else "changed:  not since creation"),
                  f"created:  {local_time(info['created_at'])[:10]} by "
                  f"{who(info['created_by'])}"]
         if info["responsible"] and info["responsible"] != info["created_by"]:
@@ -3291,7 +3624,7 @@ class ADTClient:
         a method without a test class are resolved from the testclasses
         include first. Comma-separated lists are accepted.
         """
-        root = f"/sap/bc/adt/oo/classes/{class_name.lower()}"
+        root = f"/sap/bc/adt/oo/classes/{quote(class_name.lower(), safe='')}"
         classes = [c.strip() for c in (test_class or "").split(",") if c.strip()]
         methods = [m.strip() for m in (method or "").split(",") if m.strip()]
         wild = any(ch in p for p in classes + methods for ch in "*?")
@@ -3363,7 +3696,8 @@ class ADTClient:
             if isinstance(refs, str):
                 return refs
         else:
-            refs = [self.AUNIT_PATHS[ot].format(name=name.upper())]
+            refs = [self.AUNIT_PATHS[ot].format(
+                name=quote(name.upper(), safe=""))]
         ref_xml = "".join(f'<adtcore:objectReference adtcore:uri="{u}"/>'
                           for u in refs)
         body = (
@@ -3622,7 +3956,7 @@ class ADTClient:
         if not m:
             return f"Error: no parametersId returned: {self._err_text(pr)}"
         pid = m.group(1)
-        expires = (datetime.datetime.utcnow()
+        expires = (datetime.datetime.now(datetime.timezone.utc)
                    + datetime.timedelta(minutes=expires_minutes)
                    ).strftime("%Y-%m-%dT%H:%M:%SZ")
         pt = f"{self.TRACES_BASE}/processtypes/{process_type.lower()}"
@@ -4814,12 +5148,14 @@ class ADTClient:
 
     def _put_source(self, system: System, source_url: str, source: str,
                     handle: str, transport: str | None, token: str,
-                    wk: dict) -> str | None:
+                    wk: dict,
+                    content_type: str = "text/plain; charset=utf-8"
+                    ) -> str | None:
         url = f"{source_url}&lockHandle={quote(handle, safe='')}"
         if transport:
             url += f"&corrNr={quote(transport, safe='')}"
         headers = {"X-sap-adt-sessiontype": "stateful", "X-CSRF-Token": token,
-                   "Content-Type": "text/plain; charset=utf-8"}
+                   "Content-Type": content_type}
         try:
             resp = self._client.put(url, headers=headers,
                                     content=source.encode("utf-8"), **wk)
@@ -5150,7 +5486,8 @@ class ADTClient:
 
     def _edit_sequence(self, system: System, root_url: str, source_url: str,
                        source: str, transport: str | None,
-                       create_include: tuple[str, str] | None = None
+                       create_include: tuple[str, str] | None = None,
+                       content_type: str = "text/plain; charset=utf-8"
                        ) -> str | None:
         """Lock, (optionally create a class include), PUT, unlock.
 
@@ -5175,7 +5512,7 @@ class ADTClient:
                                                transport, token, wk)
             if not put_err:
                 put_err = self._put_source(system, source_url, source, handle,
-                                           transport, token, wk)
+                                           transport, token, wk, content_type)
             unlocked = self._unlock(system, root_url, handle, token, wk)
         finally:
             self._stateful_end(system)
@@ -5202,9 +5539,18 @@ class ADTClient:
         gate = check_write(system, pkg or "", name)
         if gate:
             return gate
-        source_url = (f"{root_url}/source/main?sap-client={system.client}"
+        xml = XML_DOC_TYPES.get(object_type.upper())
+        if xml:
+            source = with_text_language(source, system.language)
+        source_url = (f"{root_url}{'' if xml else '/source/main'}"
+                      f"?sap-client={system.client}"
                       f"&sap-language={system.language}")
-        err = self._edit_sequence(system, root_url, source_url, source, transport)
+        err = self._edit_sequence(
+            system, root_url, source_url, source, transport,
+            content_type=(f"{xml}; charset=utf-8" if xml
+                          else "application/json; charset=utf-8"
+                          if object_type.upper() in SDF_TYPES
+                          else "text/plain; charset=utf-8"))
         if err:
             return err
         if activate:
@@ -5253,17 +5599,270 @@ class ADTClient:
                 f"CLAS {class_name.upper()} include {inc}")
         return f"OK: updated {class_name.upper()} include {inc} (not activated)"
 
+    # --- Write: delete ---
+
+    def _deletion(self, system: System, step: str,
+                  inner: str) -> tuple[dict | None, str | None]:
+        """POST deletion/check or deletion/delete -> (verdict, None) or
+        (None, error)."""
+        root, ctype = DELETION_TYPES[step]
+        body = (f'<?xml version="1.0" encoding="UTF-8"?><del:{root} '
+                f'{DELETION_NS}>{inner}</del:{root}>').encode("utf-8")
+        url = (f"{base_url(system.url)}/sap/bc/adt/deletion/{step}"
+               f"?sap-client={system.client}")
+        try:
+            # SAP runs a where-used inside: slow for a widely used object.
+            resp = self._post(system, url, "*/*", body, ctype, timeout=300)
+        except httpx.TimeoutException:
+            return None, (f"Error: SAP did not finish the deletion {step} in "
+                          f"time (its where-used list is probably very large)")
+        except httpx.HTTPError as e:
+            return None, f"Error: request failed: {e}"
+        if is_login_page(resp):
+            return None, (f"Error: session expired for system {system.name!r} "
+                          f"— refresh cookies and retry")
+        if resp.status_code != 200:
+            return None, (f"Error: deletion {step} HTTP {resp.status_code}: "
+                          f"{self._err_text(resp)}")
+        verdict = parse_deletion(resp.content)
+        if verdict is None:
+            return None, f"Error: SAP returned no deletion {step} result"
+        return verdict, None
+
+    def delete_object(self, system: System, object_type: str, name: str,
+                      transport: str | None = None,
+                      function_group: str | None = None) -> str:
+        """Delete one object if SAP's own deletion check allows it."""
+        if not system.allow_write:
+            return check_write(system, "")
+        if not system.allow_delete:
+            return (f"Error: deleting is disabled on system {system.name!r} "
+                    f"(set allow_delete=true in systems.json or in the web "
+                    f"admin)")
+        try:
+            path = object_root_path(object_type, name, function_group)
+        except ValueError as e:
+            return f"Error: {e}"
+        label = f"{object_type.upper()} {name.upper()}"
+        pkg, perr = self._package_of(system, object_type, name, function_group)
+        if perr:
+            return f"{perr}. Nothing was deleted"
+        gate = check_write(system, pkg or "", name)
+        if gate:
+            return gate
+        uri = f'adtcore:uri="{html.escape(path)}"'
+        verdict, err = self._deletion(system, "check", f"<del:object {uri}/>")
+        if err:
+            return f"{err}. Nothing was deleted"
+        errors = [t for k, t in verdict["messages"] if k == "E"]
+        warnings = [t for k, t in verdict["messages"] if k == "W"]
+        if not verdict["ok"]:
+            reasons = errors + warnings or [
+                f"still used by {verdict['strong']} other objects"
+                if verdict["strong"] else "SAP gave no reason"]
+            return (f"Error: SAP refuses to delete {label}. Nothing was "
+                    f"deleted:\n" + "\n".join(f"  - {r}" for r in reasons))
+
+        tr = (transport or verdict["transport"]).strip().upper()
+        tr_el = (f"<del:transportNumber>{html.escape(tr)}</del:transportNumber>"
+                 if tr else "<del:transportNumber/>")
+        result, err = self._deletion(
+            system, "delete", f"<del:object {uri}>{tr_el}</del:object>")
+        if err:
+            return err
+        if not result["ok"]:
+            reason = "; ".join(t for _, t in result["messages"]) or "no reason given"
+            return f"Error: SAP did not delete {label}: {reason}"
+        kind, _ = self.object_info(system, object_type, name, function_group)
+        if kind == "exists":
+            return f"Error: SAP reported {label} as deleted, but it still exists"
+
+        head = f"OK: deleted {label}" + (f" (recorded in transport {tr})"
+                                         if tr else "")
+        warnings += [t for k, t in result["messages"]
+                     if k == "W" and t not in warnings]
+        notes = [f"  Warning: {t}" for t in warnings]
+        if verdict["weak"] and not warnings:
+            notes.append(f"  Warning: {verdict['weak']} other objects still "
+                         f"reference it (weak references) and may need fixing")
+        return "\n".join([head, *notes])
+
+    # --- Quick fixes (Eclipse Ctrl+1) ---
+
+    def _quickfix_eval(self, system: System, src_path: str, source: str,
+                       line: int, col: int) -> list[dict] | str:
+        pos = quote(f"{src_path}#start={line},{col}", safe="")
+        url = (f"{base_url(system.url)}/sap/bc/adt/quickfixes/evaluation"
+               f"?uri={pos}&sap-client={system.client}")
+        try:
+            resp = self._post(system, url, "application/*",
+                              source.encode("utf-8"), "application/*")
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        if is_login_page(resp):
+            return (f"Error: session expired for system {system.name!r} "
+                    f"— refresh cookies and retry")
+        if resp.status_code != 200:
+            return (f"Error: quick fix evaluation HTTP {resp.status_code}: "
+                    f"{self._err_text(resp)}")
+        try:
+            return parse_quickfix_proposals(resp.content)
+        except ET.ParseError:
+            return "Error: quick fix evaluation not understood"
+
+    def quick_fix(self, system: System, object_type: str, name: str,
+                  line: int, column: int | None = None,
+                  apply: int | None = None, include: str | None = None,
+                  function_group: str | None = None,
+                  transport: str | None = None, activate: bool = True) -> str:
+        """List SAP's quick fixes at a line of an object's saved source, or
+        apply one: SAP computes the edits, they are written to the objects
+        they target (e.g. the behavior pool of a BDEF) and activated."""
+        ot = OBJECT_TYPE_ALIASES.get(object_type.upper(), object_type.upper())
+        try:
+            src_path = artifact_uri(object_root_path(ot, name, function_group),
+                                    (include or "main").lower())
+        except ValueError as e:
+            return f"Error: {e}"
+        label = f"{ot} {name.upper()}" + (f" include {include}" if include else "")
+        base = base_url(system.url)
+        source = self._fetch_source(
+            system, f"{base}{src_path}?sap-client={system.client}", label)
+        if source.startswith("Error:"):
+            return source
+        lines = source.split("\n")
+        if not 1 <= line <= len(lines):
+            return f"Error: {label} has {len(lines)} lines, no line {line}"
+        # SAP only answers for a position on the faulty word; without a column
+        # try the start of every word on the line, as a click there would.
+        cols = ([column] if column is not None else
+                [m.start() + 1 for m in re.finditer(r"\w+", lines[line - 1])]
+                or [0])
+        proposals, seen = [], set()
+        for col in cols:
+            found = self._quickfix_eval(system, src_path, source, line, col)
+            if isinstance(found, str):
+                return found
+            for p in found:
+                if (p["type"], p["name"]) not in seen:
+                    seen.add((p["type"], p["name"]))
+                    proposals.append(dict(p, col=col))
+        if not proposals:
+            return (f"No quick fix at {label} line {line}. SAP proposes them "
+                    f"for the saved source only: write the change first.")
+        if apply is None:
+            return "\n".join(
+                [f"Quick fixes at {label} line {line} (apply=N to run one):"]
+                + [f"{i}. {p['name']} [{p['type']}]"
+                   + (f"\n   {p['description']}" if p["description"] else "")
+                   for i, p in enumerate(proposals, 1)])
+        if not 1 <= apply <= len(proposals):
+            return f"Error: apply must be 1..{len(proposals)}"
+        p = proposals[apply - 1]
+        if p["type"] == "create_global_bil_class":
+            # Eclipse runs the New Class wizard for this one, not the
+            # proposal endpoint (that dumps).
+            uc = dict(x.split("=", 1) for x in p["user_content"].split("\n")
+                      if "=" in x)
+            return (f"Error: create it with create_object(object_type=\"CLAS\""
+                    f", name=\"{uc.get('name', '').upper()}\", "
+                    f"behavior_definition=\"{uc.get('behavior_definition', name).upper()}\""
+                    f", package=..., transport=...)")
+
+        if not system.allow_write:
+            return check_write(system, "")
+        body = ('<?xml version="1.0" encoding="UTF-8"?>'
+                '<quickfixes:proposalRequest xmlns:quickfixes='
+                '"http://www.sap.com/adt/quickfixes" '
+                'xmlns:adtcore="http://www.sap.com/adt/core"><input>'
+                f'<content>{html.escape(source, quote=False)}</content>'
+                f'<adtcore:objectReference adtcore:uri="{html.escape(src_path)}'
+                f'#start={line},{p["col"]}"/></input>'
+                f'<userContent>{html.escape(p["user_content"], quote=False)}'
+                f'</userContent></quickfixes:proposalRequest>')
+        try:
+            resp = self._post(system, f"{base}{p['uri']}", "application/xml",
+                              body.encode("utf-8"), "application/xml",
+                              bare=True)
+        except httpx.HTTPError as e:
+            return f"Error: request failed: {e}"
+        if resp.status_code != 200:
+            return (f"Error: SAP could not compute the quick fix (HTTP "
+                    f"{resp.status_code}): {self._err_text(resp)}")
+        try:
+            deltas = parse_quickfix_deltas(resp.content)
+        except ET.ParseError:
+            return "Error: quick fix result not understood"
+        if not deltas:
+            return f"Error: SAP returned no edit for '{p['name']}'"
+
+        # Deltas address the target's current (working) version; group them per
+        # target and write every target before activating anything.
+        by_target: dict[str, list[dict]] = {}
+        for d in deltas:
+            by_target.setdefault(d["uri"], []).append(d)
+        done, to_activate = [], []
+        for target, ds in by_target.items():
+            m = re.match(r"/sap/bc/adt/oo/classes/([^/]+)/"
+                         r"(?:includes/(\w+)|source/main)$", target)
+            if not m and target != src_path:
+                return (f"Error: '{p['name']}' edits {target}, which this tool "
+                        f"cannot write. Written so far: {done or 'nothing'}")
+            text = self._fetch_source(
+                system, f"{base}{target}?version=workingArea"
+                f"&sap-client={system.client}", target)
+            if text.startswith("Error:"):
+                return text
+            try:
+                new = apply_text_deltas(text, ds)
+            except ValueError as e:
+                return f"Error: {e} ({target})"
+            if m:
+                cls, inc = unquote(m[1]).upper(), (m[2] or "main")
+                res = self.update_class_include(system, cls, inc, new,
+                                                transport, activate=False)
+                what = ("CLAS", cls, None)
+            else:
+                res = self.update_source(system, ot, name, new, transport,
+                                         function_group, activate=False)
+                what = (ot, name, function_group)
+            if not res.startswith("OK"):
+                return res
+            done.append(target.rsplit("/sap/bc/adt/", 1)[-1])
+            if what not in to_activate:
+                to_activate.append(what)
+        out = [f"OK: applied '{p['name']}' — wrote {', '.join(done)}"]
+        if activate:
+            for t, n, fg in to_activate:
+                res = self.activate(system, t, n, fg)
+                out.append(f"activate {t} {n.upper()}: {res}")
+        return "\n".join(out)
+
     # --- Write: create (v_write Phase B) ---
 
     def create_object(self, system: System, object_type: str, name: str,
                       package: str, description: str = "",
                       source: str | None = None, transport: str | None = None,
                       service_definition: str | None = None,
-                      binding_version: str = "V2") -> str:
+                      binding_version: str = "V2",
+                      behavior_definition: str | None = None,
+                      binding_category: str = "UI",
+                      creation_properties: dict | None = None) -> str:
         ot = OBJECT_TYPE_ALIASES.get(object_type.upper(), object_type.upper())
         if ot not in CREATE_TYPES:
             return (f"Error: cannot create type {object_type!r}; valid: "
                     f"{', '.join(CREATE_TYPES)}")
+        if behavior_definition and ot != "CLAS":
+            return "Error: behavior_definition applies to CLAS only"
+        if creation_properties and ot not in SDF_TYPES:
+            return ("Error: creation_properties applies to server-driven "
+                    "(JSON) types only, e.g. SAJC")
+        # srvb:category as SAP stores it: 0 = UI, 1 = Web API (read on VNEXT).
+        category = {"UI": "0", "WEB_API": "1", "0": "0", "1": "1"}.get(
+            (binding_category or "UI").strip().upper())
+        if category is None:
+            return (f"Error: binding_category must be UI or WEB_API, got "
+                    f"{binding_category!r}")
         gate = check_write(system, package, name)
         if gate:
             return gate
@@ -5273,7 +5872,8 @@ class ADTClient:
         if not transport:
             # Creating into a change-recording package without a request makes
             # SAP open one and dump, leaving an inactive object behind.
-            tc = self.transport_check(system, package, f"{path}/{name.lower()}")
+            tc = self.transport_check(
+                system, package, f"{path}/{quote(name.lower(), safe='')}")
             # A failed check only loses the hint; the create reports SAP's error.
             if isinstance(tc, dict) and tc.get("result") == "S":
                 if tc["locked_in"]:
@@ -5299,7 +5899,10 @@ class ADTClient:
         body = build_creation_body(ot, name, package, description, responsible,
                                    service_definition, binding_version,
                                    language=system.language,
-                                   abap_language_version=abap_language_version)
+                                   abap_language_version=abap_language_version,
+                                   behavior_definition=behavior_definition,
+                                   binding_category=category,
+                                   creation_properties=creation_properties)
         # Pin sap-language on the create URL so SAP writes the description in
         # system.language, matching adtcore:masterLanguage in the body. Without
         # it the description is written in the *session logon language*, which
@@ -5355,6 +5958,9 @@ class ADTClient:
                 continue
             if short not in CREATE_TYPES:
                 skipped.append((o, short, "type không hỗ trợ create"))
+            elif short in SDF_TYPES:
+                # Needs the type's own creation_properties, unknown here.
+                skipped.append((o, short, "type JSON: chưa hỗ trợ clone"))
             elif short in SKIP_CLONE_TYPES:
                 skipped.append((o, short, "type chỉ tạo shell (v1)"))
             else:
@@ -5426,12 +6032,13 @@ class ADTClient:
             sd = self._read_srvb_servicedef(source, uri)
             if sd is None:
                 return "FAILED: không đọc được service definition của binding"
-            sd_name, version = sd
+            sd_name, version, category = sd
             sd_new = rename_map.get(sd_name.upper(), sd_name.upper())
             return self.create_object(target, "SRVB", new, package, desc,
                                       service_definition=sd_new,
                                       binding_version=version,
-                                      transport=transport)
+                                      transport=transport,
+                                      binding_category=category)
         if short == "CLAS":
             # A class is a global class (main) plus local includes:
             #   definitions/implementations = local & RAP-handler classes,
@@ -5495,7 +6102,10 @@ class ADTClient:
             return None
         url = f"{base_url(system.url)}{uri}"
         try:
-            resp = self._get(system, url, "application/xml")
+            # application/xml answers 406; SAP serves only its own type.
+            resp = self._get(
+                system, url,
+                "application/vnd.sap.adt.businessservices.servicebinding.v2+xml")
         except httpx.HTTPError:
             return None
         if resp.status_code != 200 or is_login_page(resp):
@@ -5504,7 +6114,7 @@ class ADTClient:
             root = ET.fromstring(resp.content)
         except ET.ParseError:
             return None
-        sd_name, version = None, "V2"
+        sd_name, version, category = None, "V2", "0"
         for el in root.iter():
             ln = _localname(el.tag)
             attrs = {_localname(k): v for k, v in el.attrib.items()}
@@ -5512,6 +6122,7 @@ class ADTClient:
                 sd_name = attrs["name"]
             if ln == "binding" and attrs.get("version"):
                 version = attrs["version"]
+                category = attrs.get("category") or "0"
         if not sd_name:
             return None
-        return sd_name, version
+        return sd_name, version, category

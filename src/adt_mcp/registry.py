@@ -30,6 +30,9 @@ class System:
     allow_write: bool = False
     write_packages: list[str] | None = None
     write_objects: list[str] | None = None
+    # Separate from allow_write: a delete cannot be undone from the tool, so a
+    # system that lets the agent write code does not let it delete by default.
+    allow_delete: bool = False
     # Debugging is gated separately from writing: run_class executes arbitrary
     # ABAP on the tenant, which outlives any single source change.
     allow_debug: bool = False
@@ -62,6 +65,7 @@ class System:
             allow_write=d.get("allow_write", False),
             write_packages=d.get("write_packages"),
             write_objects=d.get("write_objects"),
+            allow_delete=d.get("allow_delete", False),
             allow_debug=d.get("allow_debug", False),
             debug_timeout=int(d.get("debug_timeout", 600)),
             debug_listen_seconds=int(d.get("debug_listen_seconds", 120)),
@@ -81,7 +85,8 @@ class System:
         d.pop("name")
         # Only persist flags that were actually turned on / tuned, so a config
         # written back keeps looking like the one the user wrote by hand.
-        for field, default in (("allow_write", False), ("allow_debug", False),
+        for field, default in (("allow_write", False), ("allow_delete", False),
+                               ("allow_debug", False),
                                ("debug_timeout", 600),
                                ("debug_listen_seconds", 120)):
             if d.get(field) == default:

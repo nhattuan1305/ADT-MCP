@@ -151,7 +151,7 @@ def breakpoint_uri(object_type: str, name: str, line: int,
                              f"{', '.join(sorted(CLASS_INCLUDES))}")
         if object_type.strip().upper() != "CLAS":
             raise ValueError("include only applies to object_type CLAS")
-        return (f"{ADT}/oo/classes/{name.strip().upper()}/includes/{inc}"
+        return (f"{object_root_path('CLAS', name.strip())}/includes/{inc}"
                 f"#start={int(line)}")
     return f"{object_root_path(object_type, name, function_group)}/source/main" \
            f"#start={int(line)}"

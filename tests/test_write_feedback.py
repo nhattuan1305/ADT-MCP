@@ -1,7 +1,8 @@
 import httpx
 from starlette.testclient import TestClient
 
-from adt_mcp.adt_client import ADTClient, parse_activation
+from adt_mcp.adt_client import (ADTClient, parse_activation,
+                                 with_text_language)
 from adt_mcp.registry import System, SystemRegistry
 from adt_mcp.server import SessionKeeper, build_server
 
@@ -245,3 +246,13 @@ def test_wrapped_tools_keep_their_schema(tmp_path):
         text = client.post("/mcp", headers=headers, json=request).text
     assert '"syntax_check"' in text
     assert '"function_group"' in text and '"version"' in text
+
+
+def test_domain_xml_gets_text_language_once():
+    # Without masterLanguage SAP drops a domain's fixed-value texts.
+    bare = '<?xml version="1.0"?><doma:domain adtcore:name="ZD"><doma:content/></doma:domain>'
+    out = with_text_language(bare, "JA")
+    assert out.startswith('<?xml version="1.0"?><doma:domain adtcore:name="ZD"'
+                          ' adtcore:masterLanguage="JA" adtcore:language="JA">')
+    full = '<doma:domain adtcore:masterLanguage="EN" adtcore:language="EN"/>'
+    assert with_text_language(full, "JA") == full

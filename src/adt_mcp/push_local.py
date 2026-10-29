@@ -29,7 +29,7 @@ from .registry import System
 
 CLASS_ROLES = ["main", "definitions", "implementations", "macros",
                "testclasses"]
-SOURCE_TYPES = {"TABL", "DDLS", "DDLX", "DCLS", "BDEF", "SRVD", "CLAS",
+SOURCE_TYPES = {"TABL", "STRU", "DRTY", "DSFD", "DRAS", "DTEB", "DDLS", "DDLX", "DCLS", "BDEF", "SRVD", "CLAS",
                 "INTF", "PROG"}
 CREATE_ONLY_TYPES = {"SRVB"}
 MODES = ("sync", "check", "activate", "status", "accept_sap", "deploy")
@@ -155,6 +155,14 @@ class _Obj:
         self.description = str(raw.get("description") or self.name)
         self.service_definition = raw.get("service_definition")
         self.binding_version = raw.get("binding_version") or "V2"
+        self.binding_category = raw.get("binding_category") or "UI"
+        # Objects that need each other's activated types (custom entity +
+        # its query class, table function + AMDP class) cannot pass a check
+        # one by one; their check errors are left to the joint activation.
+        self.activate_together = raw.get("activate_together", False)
+        if not isinstance(self.activate_together, bool):
+            raise PushError(f"{self.key}: activate_together must be true or "
+                            f"false")
         files = raw.get("files") or {}
         if not isinstance(files, dict):
             raise PushError(f"{self.key}: files must be an object")
@@ -265,6 +273,7 @@ class _Run:
         dupes = sorted({k for k in keys if keys.count(k) > 1})
         if dupes:
             raise PushError(f"duplicate objects in manifest: {', '.join(dupes)}")
+        self.all_objs = all_objs
         if phase is None and not objects:
             self.scope_label = "all objects"
             self.objs = all_objs
@@ -456,6 +465,13 @@ class _Run:
     def _record_check(self, o: _Obj, msgs, prefix: str, extra: dict):
         errors = sum(1 for m in msgs if m.get("type", "")[:1] in ERROR_TYPES)
         warnings = sum(1 for m in msgs if m.get("type", "")[:1] == "W")
+        if errors and o.activate_together:
+            # SAP checks the group again when activating it in one call.
+            self._add(o, True, f"{prefix}{errors} error(s) left to the joint "
+                               f"activation (activate_together)",
+                      self._msg_lines(o, msgs), **extra, check="deferred",
+                      errors=errors, warnings=warnings)
+            return None
         if errors:
             text = f"{prefix}{errors} error(s)"
         elif warnings:
@@ -499,7 +515,7 @@ class _Run:
             res = self._sap(self.adt.create_object(
                 self.system, o.type, o.name, self.package, o.description,
                 None, self.transport, o.service_definition,
-                o.binding_version))
+                o.binding_version, binding_category=o.binding_category))
             if res.startswith("Error:"):
                 self._add(o, False, res, **fail)
                 return res
@@ -1023,10 +1039,22 @@ class _Run:
                 refusals.append(f"{o.key}: written but not checked (the "
                                 f"last sync stopped before its check)")
                 continue
-            if entry.get("check") != "ok":
+            deferred = (entry.get("check") == "deferred"
+                        and o.activate_together)
+            if entry.get("check") != "ok" and not deferred:
                 refusals.append(f"{o.key}: last check had "
                                 f"{entry.get('errors', '?')} error(s)")
                 continue
+            if o.activate_together:
+                in_scope = {x.key for x in self.objs}
+                missing = [x.key for x in self.all_objs
+                           if x.activate_together and x.phase == o.phase
+                           and x.key not in in_scope]
+                if missing:
+                    refusals.append(f"{o.key}: activate_together with "
+                                    f"{', '.join(missing)}, which is not in "
+                                    f"this scope (use phase={o.phase})")
+                    continue
             old = entry.get("files") or {}
             for role, local in self.local[o.key].items():
                 if (old.get(role) or {}).get("local") != _hash(local):

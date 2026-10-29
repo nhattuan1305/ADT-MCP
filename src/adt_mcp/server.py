@@ -233,7 +233,7 @@ CORE_TOOLS = {
     "clone_package", "push_local",
 }
 
-# Defined but not offered. Cross trace: on VNEXT (2026-10-25) the OData V4
+# Defined but not offered. Cross trace: on a test tenant (2026-10-25) the OData V4
 # request was caught with the right components at level 2, yet SAP recorded
 # 0 records, so every call was a wasted turn. Re-enable once a level that
 # records is found.
@@ -315,7 +315,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                    objects: list[dict | str] | None = None,
                    to_dir: str | None = None,
                    full: bool = False) -> str:
-        """Fetch ABAP source. object_type CLAS/PROG/INTF/INCL/FUGR/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU, or MSAG for message class texts; FUGR needs function_group.
+        """Fetch ABAP source. object_type CLAS/PROG/INTF/INCL/FUGR/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU, CDS DRTY (type)/DSFD (scalar function)/DRAS (aspect)/DTEB (entity buffer), a JSON type (SAJC, APLO, NROB…; returns its JSON), DOMA / DTEL (returns its XML: type, length, fixed values / labels), or MSAG for message class texts; FUGR needs function_group.
 
         start_line/end_line (1-based, inclusive) return only that range. A
         source over 20000 chars is not returned whole: you get its size and
@@ -448,7 +448,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     def search_objects(system: str, query: str, max_results: int = 20,
                        object_type: str = "", user: str = "",
                        released: bool = False) -> str:
-        """Search ABAP objects by name/wildcard (e.g. 'ZCL_ORDER*'). Filters: object_type (CLAS, DDLS…), user (responsible, e.g. CB998…), released=True keeps objects released under any contract (C0 extend-only and key-user-only included), e.g. query='I_*COUNTRY*'; confirm use in code with api_release_state (C1). No package filter: use list_package."""
+        """Search ABAP objects by name/wildcard (e.g. 'ZCL_ORDER*'). Filters: object_type (CLAS, DDLS…), user (responsible, e.g. CB…), released=True keeps objects released under any contract (C0 extend-only and key-user-only included), e.g. query='I_*COUNTRY*'; confirm use in code with api_release_state (C1). No package filter: use list_package."""
         sys, err = _resolve(system)
         if err:
             return err
@@ -662,6 +662,15 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         if not res:
             return "(no dependencies found)"
         return "\n".join(f"{r['relation']:<12} {r['name']}" for r in res)
+
+    @tool("annotation_chain")
+    def annotation_chain(system: str, entity: str, element: str = "",
+                         variant: str = "") -> str:
+        """Annotations in effect on a CDS entity, or on one element (field) of it, each with its source object: the CDS, a metadata extension (DDLX), a data element... Overridden values listed apart. Use when an annotation change has no effect on the Fiori UI. element = field name as in the CDS; variant = DDLX variant."""
+        sys, err = _resolve(system)
+        if err:
+            return err
+        return adt.annotation_chain(sys, entity, element, variant)
 
     @tool("syntax_check")
     def syntax_check(system: str, object_type: str, name: str,
@@ -930,7 +939,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("find_user")
     def find_user(system: str, query: str = "", max_results: int = 20) -> str:
-        """Find SAP users by id or name, ignoring case and accents ('nhat' finds 'Pham Dang Nhat'). Gives the CB… id for debug_user, or who an id in get_object_info / list_transports is."""
+        """Find SAP users by id or name, ignoring case and accents ('muller' finds 'Müller'). Gives the CB… id for debug_user, or who an id in get_object_info / list_transports is."""
         sys, err = _resolve(system)
         if err:
             return err
@@ -994,7 +1003,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                       transport: str | None = None,
                       function_group: str | None = None,
                       activate: bool = True) -> str:
-        """Edit + activate an object (write; needs allow_write). Types CLAS/PROG/INTF/INCL/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU/FUGR. activate=False to defer. transport omitted = the request the object is already recorded in."""
+        """Edit + activate an object (write; needs allow_write). Types CLAS/PROG/INTF/INCL/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU/FUGR/DRTY/DSFD/DRAS/DTEB, or a JSON type (SAJC, APLO, NROB…; source = the full JSON), or DOMA / DTEL (source = the full XML as get_source returns it). activate=False to defer. transport omitted = the request the object is already recorded in."""
         sys, err = _resolve(system)
         if err:
             return err
@@ -1059,14 +1068,18 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                       description: str = "", source: str | None = None,
                       transport: str | None = None,
                       service_definition: str | None = None,
-                      binding_version: str = "V2") -> str:
-        """Create RAP object (write; needs allow_write). Types CLAS/PROG/INTF/DDLS/DDLX/DCLS/DTEL/DOMA/BDEF/SRVD/SRVB/TABL. package must exist; transport for transportable pkgs (without it the package is checked first: a change-recording package gets an error listing its open requests, nothing created); source (if given) is written+activated; SRVB needs service_definition, then publish_service_binding."""
+                      binding_version: str = "V2",
+                      behavior_definition: str | None = None,
+                      binding_category: str = "UI",
+                      creation_properties: dict | None = None) -> str:
+        """Create RAP object (write; needs allow_write). Types CLAS/PROG/INTF/DDLS/DDLX/DCLS/DTEL/DOMA/BDEF/SRVD/SRVB/TABL/STRU, CDS DRTY (simple/enum type)/DSFD (scalar function)/DRAS (aspect)/DTEB (entity buffer, same name as its view). package must exist; transport for transportable pkgs (without it the package is checked first: a change-recording package gets an error listing its open requests, nothing created); source (if given) is written+activated; SRVB needs service_definition, then publish_service_binding; binding_version V2|V4, binding_category UI|WEB_API (e.g. U4W = V4 + WEB_API). CLAS with behavior_definition=<BDEF> creates the behavior pool like Eclipse's quick fix: SAP generates the local handler classes with every method the BDEF needs (read them with get_class_include implementations); leave source empty, then activate. Server-driven (JSON) types — SAJC/SAJT job catalog/template, APLO app log, NROB number range, EVTB event binding, CHDO change document, SMBC BC maintenance object, SMTG email template, UIAD/UIPG/UIST launchpad… — take creation_properties = the New-wizard fields (SAJC: {"className": "ZCL_X"}); source, if given, is the full JSON (read one with get_source). DOMA / DTEL: source is the object's XML (domain: data type, length, fixed values; data element: domain or built-in type, field labels); read one with get_source and keep its element order. Objects that need each other (custom entity + its query class, table function + its AMDP class): create both WITHOUT source, update_source(activate=False) each, then activate(objects=[both]) — with source each create fails on the missing other one."""
         sys, err = _resolve(system)
         if err:
             return err
         res = adt.create_object(sys, object_type, name, package, description,
                                 source, transport, service_definition,
-                                binding_version)
+                                binding_version, behavior_definition,
+                                binding_category, creation_properties)
         return with_result("create_object",
                            f"{object_type.upper()} {name.upper()}", res,
                            "" if source else "created")
@@ -1088,7 +1101,10 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
         activate = activate the scope in one call, refused unless the last sync
         checked clean and nothing changed since, and refused when a class has
         inactive changes in parts not in the manifest (purpose "ut": in any
-        part but testclasses, except friend declarations);
+        part but testclasses, except friend declarations). Objects that need
+        each other (custom entity + query class, table function + AMDP class):
+        "activate_together": true on each, same phase; their check errors
+        are deferred to the joint activation;
         deploy = sync, then activate, then run_unit_tests for each CLAS that
         has a testclasses file, all in one reply (phase or objects). Stops at
         the first failing step: a check error means nothing is activated, an
@@ -1141,6 +1157,39 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             return err2
         return adt.clone_package(src, tgt, source_package, target_package,
                                  suffix, dry_run, transport)
+
+    @tool("delete_object")
+    async def delete_object(system: str, object_type: str, name: str,
+                            transport: str | None = None,
+                            function_group: str | None = None) -> str:
+        """Delete an object after SAP's own deletion check agrees. Cannot be undone (write; needs allow_write + allow_delete + write_packages). Types CLAS/INTF/PROG/INCL/FUGR (function module, needs function_group)/DDLS/DDLX/DCLS/BDEF/SRVD/SRVB/TABL/STRU/VIEW/DTEL/DOMA/MSAG/DRTY/DSFD/DRAS/DTEB, and JSON types (SAJC, APLO, NROB…). SAP refuses objects still in use (delete the users first, e.g. DDLX before its DDLS); its reasons are returned and nothing is deleted. transport omitted = the request the object is recorded in."""
+        def work():
+            sys, err = _resolve(system)
+            if err:
+                return err
+            return adt.delete_object(sys, object_type, name, transport,
+                                     function_group)
+        # The deletion check runs a where-used: keep it off the event loop.
+        return await anyio.to_thread.run_sync(
+            lambda: keeper.call(system, work))
+
+    @tool("quick_fix")
+    async def quick_fix(system: str, object_type: str, name: str, line: int,
+                        column: int | None = None, apply: int | None = None,
+                        include: str | None = None,
+                        function_group: str | None = None,
+                        transport: str | None = None,
+                        activate: bool = True) -> str:
+        """SAP quick fixes (Eclipse Ctrl+1) at a line of an object's SAVED source. Without apply: numbered list. apply=N: SAP computes the edit; it is written to the object it targets (often another one) and activated (write; needs allow_write). Main use: after adding a determination/validation/action to a BDEF with update_source, quick_fix on that BDEF line → 'Add method … in local class lhc_…' writes the handler method into the behavior pool. column (0-based) optional: by default every word on the line is tried. CLAS: include=definitions|implementations|testclasses."""
+        def work():
+            sys, err = _resolve(system)
+            if err:
+                return err
+            return adt.quick_fix(sys, object_type, name, line, column, apply,
+                                 include, function_group, transport, activate)
+        # One evaluation per word on the line, then writes + activation.
+        return await anyio.to_thread.run_sync(
+            lambda: keeper.call(system, work))
 
     # ------------------------------------------------------------------
     # Debugger. Everything below additionally needs "allow_debug": true on the

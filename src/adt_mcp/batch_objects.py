@@ -7,7 +7,8 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 
-from .adt_client import (OBJECT_TYPE_ALIASES, local_time, object_root_path)
+from .adt_client import (OBJECT_TYPE_ALIASES, SDF_TYPES, XML_DOC_TYPES,
+                         local_time, object_root_path)
 
 _SESSION_GONE = re.compile(r"session expired|cookie expired"
                            r"|csrf token validation failed", re.IGNORECASE)
@@ -19,7 +20,9 @@ _EXT = {"CLAS": "clas.abap", "INTF": "intf.abap", "PROG": "prog.abap",
         "INCL": "incl.abap", "FUGR": "fugr.abap", "DDLS": "ddls.asddls",
         "DDLX": "ddlx.asddlx", "BDEF": "bdef.asbdef", "SRVD": "srvd.srvdsl",
         "TABL": "tabl.astabl", "STRU": "tabl.astabl", "VIEW": "view.abap",
-        "MSAG": "msag.txt"}
+        "DCLS": "dcls.asdcls", "MSAG": "msag.txt",
+        **{t: f"{t.lower()}.xml" for t in XML_DOC_TYPES},
+        **{t: f"{t.lower().replace('/', '_')}.json" for t in SDF_TYPES}}
 
 
 def parse_objects(objects) -> "list[dict] | str":
@@ -102,9 +105,11 @@ def get_object_info_batch(adt, system, objects) -> str:
         state = ("inactive" if adt.is_inactive(info, root, inactive)
                  else "active")
         desc = f" — {info['description']}" if info["description"] else ""
+        # SAP sends no changedAt/By for an object never edited: show creation.
+        at, by = ((info["changed_at"], info["changed_by"]) if info["changed_at"]
+                  else (info["created_at"], info["created_by"]))
         return (f"{label} package={info['package'] or '(none)'} {state} "
-                f"changed={local_time(info['changed_at'])[:16]} "
-                f"by {info['changed_by'] or '?'}{desc}")
+                f"changed={local_time(at)[:16]} by {by or '?'}{desc}")
     return _join(_run(items, line))
 
 

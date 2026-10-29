@@ -7,3 +7,4 @@ systems.json
 *.egg-info/
 *.log
 cookies/
+.claude/settings.local.json

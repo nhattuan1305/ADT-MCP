@@ -17,7 +17,7 @@
     "auth": "cookie",
     "cookie_file": "C:\\path\\to\\my-cloud-full-cookies.txt",
     "allow_write": true,
-    "write_packages": ["ZVNEXT_*", "$TMP"],
+    "write_packages": ["ZDEMO_*", "$TMP"],
     "write_objects": ["ZI_*", "ZC_*", "ZBP_*", "ZCL_*", "ZSD_*", "ZSB_*"],
     "allow_debug": true,
     "debug_timeout": 600,
