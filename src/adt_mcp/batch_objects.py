@@ -20,8 +20,9 @@ _EXT = {"CLAS": "clas.abap", "INTF": "intf.abap", "PROG": "prog.abap",
         "INCL": "incl.abap", "FUGR": "fugr.abap", "DDLS": "ddls.asddls",
         "DDLX": "ddlx.asddlx", "BDEF": "bdef.asbdef", "SRVD": "srvd.srvdsl",
         "TABL": "tabl.astabl", "STRU": "tabl.astabl", "VIEW": "view.abap",
-        "DCLS": "dcls.asdcls", "MSAG": "msag.txt",
+        "DCLS": "dcls.asdcls",
         **{t: f"{t.lower()}.xml" for t in XML_DOC_TYPES},
+        "MSAG": "msag.txt",  # get_source gives MSAG as a text list
         **{t: f"{t.lower().replace('/', '_')}.json" for t in SDF_TYPES}}
 
 

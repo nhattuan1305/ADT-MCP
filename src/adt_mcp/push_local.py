@@ -30,7 +30,7 @@ from .registry import System
 CLASS_ROLES = ["main", "definitions", "implementations", "macros",
                "testclasses"]
 SOURCE_TYPES = {"TABL", "STRU", "DRTY", "DSFD", "DRAS", "DTEB", "DDLS", "DDLX", "DCLS", "BDEF", "SRVD", "CLAS",
-                "INTF", "PROG"}
+                "INTF", "PROG", "DOMA", "DTEL", "TTYP"}  # last three: an XML file
 CREATE_ONLY_TYPES = {"SRVB"}
 MODES = ("sync", "check", "activate", "status", "accept_sap", "deploy")
 OUTPUTS = ("both", "table", "json")

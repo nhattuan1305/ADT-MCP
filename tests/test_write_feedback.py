@@ -1,7 +1,8 @@
 import httpx
 from starlette.testclient import TestClient
 
-from adt_mcp.adt_client import (ADTClient, parse_activation,
+from adt_mcp.adt_client import (ADTClient, artifact_uri, object_root_path,
+                                 parse_activation, source_hash,
                                  with_text_language)
 from adt_mcp.registry import System, SystemRegistry
 from adt_mcp.server import SessionKeeper, build_server
@@ -256,3 +257,14 @@ def test_domain_xml_gets_text_language_once():
                           ' adtcore:masterLanguage="JA" adtcore:language="JA">')
     full = '<doma:domain adtcore:masterLanguage="EN" adtcore:language="EN"/>'
     assert with_text_language(full, "JA") == full
+
+
+def test_xml_object_is_its_own_source_and_hash_ignores_save_stamps():
+    root = object_root_path("DOMA", "ZD")
+    assert artifact_uri(root, "main") == root
+    assert artifact_uri(object_root_path("DDLS", "ZI"), "main").endswith("/source/main")
+    a = '<?xml version="1.0"?><d adtcore:changedAt="1" adtcore:version="inactive"><x>1</x></d>'
+    b = ('<?xml version="1.0"?><d adtcore:changedAt="2" adtcore:version="active">'
+         '<atom:link href="log" rel="activationlog"/><x>1</x></d>')
+    assert source_hash(a) == source_hash(b)
+    assert source_hash(a) != source_hash(a.replace("<x>1", "<x>2"))

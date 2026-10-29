@@ -30,7 +30,7 @@ to the folder). Objects are processed in manifest order.
 
 | Field | Meaning |
 | --- | --- |
-| `type` | TABL, STRU, DRTY, DSFD, DRAS, DTEB, DDLS, DDLX, DCLS, BDEF, SRVD, CLAS, INTF, PROG (source), or SRVB (created only, no source). |
+| `type` | TABL, STRU, DRTY, DSFD, DRAS, DTEB, DDLS, DDLX, DCLS, BDEF, SRVD, CLAS, INTF, PROG (source); DOMA, DTEL, TTYP (an XML file, format in `sap-adt-create-object/references/ddic-xml.md`); or SRVB (created only, no source). |
 | `name` | Upper case, `A-Z 0-9 _ /`, max 30 characters. |
 | `action` | `create` = create when missing; `edit` = never create. |
 | `phase` | Integer. Scope a call with `phase=N`. |

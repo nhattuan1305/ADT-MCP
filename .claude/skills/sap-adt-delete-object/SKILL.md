@@ -29,7 +29,7 @@ delete_object(system, object_type, name, transport=None, function_group=None)
 
 - Types: CLAS, INTF, PROG, INCL, FUGR (function module; needs
   `function_group`), DDLS, DDLX, DCLS, BDEF, SRVD, SRVB, TABL, STRU, VIEW,
-  DTEL, DOMA, MSAG, DRTY, DSFD, DRAS, DTEB, and JSON-based types (SAJC, APLO, NROB… as in `create_object`).
+  DTEL, DOMA, TTYP, MSAG, DEVC (an empty package), DRTY, DSFD, DRAS, DTEB, and JSON-based types (SAJC, APLO, NROB… as in `create_object`).
 - `transport`: left out = the request the object is recorded in.
 
 ## Example

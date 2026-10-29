@@ -52,7 +52,8 @@ push_local(system, dir, mode, phase=None, objects=None, transport=None,
 3. Per phase: `deploy` (= `sync` → `activate` → unit tests in one call), or
    `sync` → fix files until clean → `activate`. Then the next phase.
 4. A later phase that uses objects of an earlier one must wait until those are
-   active: SAP checks against active versions.
+   active: SAP checks against active versions. DDIC chains need one phase
+   each: DOMA, then the DTEL on it, then a TTYP / table using the DTEL.
 5. Objects that need each other (custom entity + query class, table function +
    AMDP class): same phase, `"activate_together": true` on each. Their check
    errors no longer block; SAP checks them when activating the group.

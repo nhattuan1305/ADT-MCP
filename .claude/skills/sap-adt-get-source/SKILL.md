@@ -1,6 +1,6 @@
 ---
 name: sap-adt-get-source
-description: Read the ABAP source of an object (CLAS, PROG, INTF, INCL, FUGR, DDLS, DDLX, BDEF, SRVD, TABL, VIEW, STRU, CDS DRTY / DSFD / DRAS / DTEB, server-driven JSON types, DOMA / DTEL as XML) or the texts of a message class (MSAG), inline, as a line range, as public declarations only, or written to local files. Use when you need to read, review, download or edit code that lives on SAP, check a method signature of a standard class, or save several objects to a folder before changing them. Prefer get_object_structure + get_class_method_source for one method of a large class, grep_package to search a package, get_object_info for metadata only. Tool `get_source` of the sap-adt MCP server.
+description: Read the ABAP source of an object (CLAS, PROG, INTF, INCL, FUGR, DDLS, DDLX, BDEF, SRVD, TABL, VIEW, STRU, CDS DRTY / DSFD / DRAS / DTEB, server-driven JSON types, DOMA / DTEL / TTYP as XML) or the texts of a message class (MSAG), inline, as a line range, as public declarations only, or written to local files. Use when you need to read, review, download or edit code that lives on SAP, check a method signature of a standard class, or save several objects to a folder before changing them. Prefer get_object_structure + get_class_method_source for one method of a large class, grep_package to search a package, get_object_info for metadata only. Tool `get_source` of the sap-adt MCP server.
 ---
 
 # get_source
@@ -17,7 +17,7 @@ objects to local files and returns only the file list + outline.
 - See the public API of a standard class/interface (`section="public"`).
 - Read the texts of a message class (`object_type="MSAG"`).
 - Read a domain's type, length, conversion exit and fixed values
-  (`object_type="DOMA"`), or a data element's type and labels (`"DTEL"`); both return XML.
+  (`object_type="DOMA"`), a data element's type and labels (`"DTEL"`), or a table type (`"TTYP"`); all return XML.
 
 ## When not to use
 
@@ -38,7 +38,7 @@ get_source(system, object_type, name, function_group=None,
 - `section="public"` (CLAS/INTF): class header + PUBLIC SECTION (or the whole interface), comments removed.
 - `to_file=<absolute path>`: writes the file and returns file names + outline; then Grep/Read the local file. A CLAS also writes its non-empty includes next to it (`ZCL_X.clas.abap` → `ZCL_X.locals_def.abap`, `.locals_imp.abap`, `.macros.abap`, `.testclasses.abap`).
 - `objects=[…]` + `to_dir=<absolute folder>`: up to 50 objects, one file each. An object is `{"type":"DDLS","name":"ZI_A"}`, `"DDLS ZI_A"` or `"DDLS:ZI_A"`. Pass only `objects` and `to_dir` in this form.
-  JSON types are saved as `.json`, DOMA / DTEL as `.xml`.
+  JSON types are saved as `.json`, DOMA / DTEL / TTYP as `.xml`.
 - `full=true`: return a source over 20000 characters in full (costs tokens).
 - `function_group`: required for FUGR.
 

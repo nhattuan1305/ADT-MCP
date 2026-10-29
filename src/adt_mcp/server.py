@@ -315,7 +315,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                    objects: list[dict | str] | None = None,
                    to_dir: str | None = None,
                    full: bool = False) -> str:
-        """Fetch ABAP source. object_type CLAS/PROG/INTF/INCL/FUGR/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU, CDS DRTY (type)/DSFD (scalar function)/DRAS (aspect)/DTEB (entity buffer), a JSON type (SAJC, APLO, NROB…; returns its JSON), DOMA / DTEL (returns its XML: type, length, fixed values / labels), or MSAG for message class texts; FUGR needs function_group.
+        """Fetch ABAP source. object_type CLAS/PROG/INTF/INCL/FUGR/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU, CDS DRTY (type)/DSFD (scalar function)/DRAS (aspect)/DTEB (entity buffer), a JSON type (SAJC, APLO, NROB…; returns its JSON), DOMA / DTEL / TTYP (returns its XML: type, length, fixed values / labels / row type), or MSAG for message class texts; FUGR needs function_group.
 
         start_line/end_line (1-based, inclusive) return only that range. A
         source over 20000 chars is not returned whole: you get its size and
@@ -1003,7 +1003,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                       transport: str | None = None,
                       function_group: str | None = None,
                       activate: bool = True) -> str:
-        """Edit + activate an object (write; needs allow_write). Types CLAS/PROG/INTF/INCL/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU/FUGR/DRTY/DSFD/DRAS/DTEB, or a JSON type (SAJC, APLO, NROB…; source = the full JSON), or DOMA / DTEL (source = the full XML as get_source returns it). activate=False to defer. transport omitted = the request the object is already recorded in."""
+        """Edit + activate an object (write; needs allow_write). Types CLAS/PROG/INTF/INCL/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU/FUGR/DRTY/DSFD/DRAS/DTEB, or a JSON type (SAJC, APLO, NROB…; source = the full JSON), or DOMA / DTEL / TTYP (source = the full XML as get_source returns it), or MSAG (source = message class XML; listed messages are added or replaced, others stay; get_source shows MSAG as a text list). activate=False to defer. transport omitted = the request the object is already recorded in."""
         sys, err = _resolve(system)
         if err:
             return err
@@ -1072,7 +1072,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                       behavior_definition: str | None = None,
                       binding_category: str = "UI",
                       creation_properties: dict | None = None) -> str:
-        """Create RAP object (write; needs allow_write). Types CLAS/PROG/INTF/DDLS/DDLX/DCLS/DTEL/DOMA/BDEF/SRVD/SRVB/TABL/STRU, CDS DRTY (simple/enum type)/DSFD (scalar function)/DRAS (aspect)/DTEB (entity buffer, same name as its view). package must exist; transport for transportable pkgs (without it the package is checked first: a change-recording package gets an error listing its open requests, nothing created); source (if given) is written+activated; SRVB needs service_definition, then publish_service_binding; binding_version V2|V4, binding_category UI|WEB_API (e.g. U4W = V4 + WEB_API). CLAS with behavior_definition=<BDEF> creates the behavior pool like Eclipse's quick fix: SAP generates the local handler classes with every method the BDEF needs (read them with get_class_include implementations); leave source empty, then activate. Server-driven (JSON) types — SAJC/SAJT job catalog/template, APLO app log, NROB number range, EVTB event binding, CHDO change document, SMBC BC maintenance object, SMTG email template, UIAD/UIPG/UIST launchpad… — take creation_properties = the New-wizard fields (SAJC: {"className": "ZCL_X"}); source, if given, is the full JSON (read one with get_source). DOMA / DTEL: source is the object's XML (domain: data type, length, fixed values; data element: domain or built-in type, field labels); read one with get_source and keep its element order. Objects that need each other (custom entity + its query class, table function + its AMDP class): create both WITHOUT source, update_source(activate=False) each, then activate(objects=[both]) — with source each create fails on the missing other one."""
+        """Create RAP object (write; needs allow_write). Types CLAS/PROG/INTF/DDLS/DDLX/DCLS/DTEL/DOMA/TTYP (table type)/MSAG (message class)/DEVC (sub-package of `package`, which lends it software component and language version)/BDEF/SRVD/SRVB/TABL/STRU, CDS DRTY (simple/enum type)/DSFD (scalar function)/DRAS (aspect)/DTEB (entity buffer, same name as its view). package must exist; transport for transportable pkgs (without it the package is checked first: a change-recording package gets an error listing its open requests, nothing created); source (if given) is written+activated; SRVB needs service_definition, then publish_service_binding; binding_version V2|V4, binding_category UI|WEB_API (e.g. U4W = V4 + WEB_API). CLAS with behavior_definition=<BDEF> creates the behavior pool like Eclipse's quick fix: SAP generates the local handler classes with every method the BDEF needs (read them with get_class_include implementations); leave source empty, then activate. Server-driven (JSON) types — SAJC/SAJT job catalog/template, APLO app log, NROB number range, EVTB event binding, CHDO change document, SMBC BC maintenance object, SMTG email template, UIAD/UIPG/UIST launchpad… — take creation_properties = the New-wizard fields (SAJC: {"className": "ZCL_X"}); source, if given, is the full JSON (read one with get_source). DOMA / DTEL / TTYP / MSAG: source is the object's XML (domain: data type, length, fixed values; data element: domain or built-in type, field labels; table type: row type, access, key; message class: its messages); read one with get_source and keep its element order. Objects that need each other (custom entity + its query class, table function + its AMDP class): create both WITHOUT source, update_source(activate=False) each, then activate(objects=[both]) — with source each create fails on the missing other one."""
         sys, err = _resolve(system)
         if err:
             return err
@@ -1145,10 +1145,10 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                       target_system: str | None = None, suffix: str = "_VN",
                       dry_run: bool = True,
                       transport: str | None = None) -> str:
-        """Clone mọi object của source_package sang target_package (PHẢI tồn tại sẵn),
+        """Clone mọi object của source_package sang target_package (PHẢI tồn tại sẵn; tạo bằng create_object DEVC),
         thêm suffix (mặc định _VN) vào mọi tên và sửa tham chiếu chéo trong source.
         dry_run=True (mặc định) chỉ in kế hoạch. target_system bỏ trống = cùng system.
-        Bỏ qua DTEL/DOMA (chỉ tạo shell). Cần allow_write trên system đích."""
+        DOMA/DTEL/TTYP được copy cả nội dung. Bỏ qua type JSON (SAJC, APLO…). Cần allow_write trên system đích."""
         src, err = _resolve(system)
         if err:
             return err
@@ -1162,7 +1162,7 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     async def delete_object(system: str, object_type: str, name: str,
                             transport: str | None = None,
                             function_group: str | None = None) -> str:
-        """Delete an object after SAP's own deletion check agrees. Cannot be undone (write; needs allow_write + allow_delete + write_packages). Types CLAS/INTF/PROG/INCL/FUGR (function module, needs function_group)/DDLS/DDLX/DCLS/BDEF/SRVD/SRVB/TABL/STRU/VIEW/DTEL/DOMA/MSAG/DRTY/DSFD/DRAS/DTEB, and JSON types (SAJC, APLO, NROB…). SAP refuses objects still in use (delete the users first, e.g. DDLX before its DDLS); its reasons are returned and nothing is deleted. transport omitted = the request the object is recorded in."""
+        """Delete an object after SAP's own deletion check agrees. Cannot be undone (write; needs allow_write + allow_delete + write_packages). Types CLAS/INTF/PROG/INCL/FUGR (function module, needs function_group)/DDLS/DDLX/DCLS/BDEF/SRVD/SRVB/TABL/STRU/VIEW/DTEL/DOMA/TTYP/MSAG/DEVC (empty package)/DRTY/DSFD/DRAS/DTEB, and JSON types (SAJC, APLO, NROB…). SAP refuses objects still in use (delete the users first, e.g. DDLX before its DDLS); its reasons are returned and nothing is deleted. transport omitted = the request the object is recorded in."""
         def work():
             sys, err = _resolve(system)
             if err:

@@ -1,6 +1,6 @@
 ---
 name: sap-adt-create-object
-description: Create a new ABAP repository object on SAP (CLAS, PROG, INTF, DDLS, DDLX, DCLS, DTEL, DOMA, BDEF, SRVD, SRVB, TABL, STRU, CDS types DRTY / DSFD / DRAS / DTEB, and JSON-based types such as SAJC job catalogs, APLO, NROB) and optionally write and activate its source. Use when the user wants to create a class, CDS view, behavior definition, service definition or binding, table, structure, behavior pool from a BDEF, or an application job catalog/template. Prefer update_source for objects that already exist and push_local for a whole case folder. Tool `create_object` of the sap-adt MCP server.
+description: Create a new ABAP repository object on SAP (CLAS, PROG, INTF, DDLS, DDLX, DCLS, DTEL, DOMA, TTYP, MSAG, DEVC, BDEF, SRVD, SRVB, TABL, STRU, CDS types DRTY / DSFD / DRAS / DTEB, and JSON-based types such as SAJC job catalogs, APLO, NROB) and optionally write and activate its source. Use when the user wants to create a class, CDS view, behavior definition, service definition or binding, table, structure, behavior pool from a BDEF, or an application job catalog/template. Prefer update_source for objects that already exist and push_local for a whole case folder. Tool `create_object` of the sap-adt MCP server.
 ---
 
 # create_object
@@ -14,7 +14,7 @@ consequence: a new object lands in the package and in a transport. · **core:** 
 
 ## When to use
 
-- A new CLAS / PROG / INTF / DDLS / DDLX / DCLS / DTEL / DOMA / BDEF / SRVD / TABL / STRU (structure).
+- A new CLAS / PROG / INTF / DDLS / DDLX / DCLS / DTEL / DOMA / TTYP (table type) / MSAG (message class) / BDEF / SRVD / TABL / STRU (structure).
 - CDS objects besides DDLS: DRTY (simple or enum type), DSFD (scalar function
   definition), DRAS (aspect), DTEB (entity buffer; same name as its view entity,
   which needs `@AbapCatalog.entityBuffer.definitionAllowed: true`).
@@ -41,6 +41,10 @@ create_object(system, object_type, name, package, description="",
 ```
 
 - `package`: must exist. A structure package cannot hold objects; use a sub-package.
+- DEVC (package): `package` is the parent. The new package takes the parent's
+  software component, transport layer and language version, and the session
+  user as responsible. Under a local component (`ZLOCAL`) it does not record
+  changes and takes no transport, as in Eclipse.
 - `transport`: needed for transportable packages. Left out, the server asks
   SAP first (like Eclipse's request dialog): an existing recording is reused;
   a change-recording package **stops with nothing created** and lists the open
@@ -54,9 +58,10 @@ create_object(system, object_type, name, package, description="",
   write logic with `update_class_include`.
 - `creation_properties`: the New-wizard fields of a JSON type (SAJC:
   `{"className": "ZCL_DEMO_JOB"}`). `source` for these types is the full JSON.
-- DOMA / DTEL: `source` is the object's XML (domain: data type, length,
-  conversion exit, fixed values, value table; data element: domain or
-  built-in type, field labels). Format and rules:
+- DOMA / DTEL / TTYP / MSAG: `source` is the object's XML (domain: data type,
+  length, conversion exit, fixed values, value table; data element: domain or
+  built-in type, field labels; table type: row type, access, key; message
+  class: its messages). Format and rules:
   [references/ddic-xml.md](references/ddic-xml.md).
 
 Last line is `RESULT_JSON {tool, object, ok, status}`; `status` is `created`

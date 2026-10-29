@@ -112,11 +112,8 @@ def rewrite_references(source: str, rename_map: dict[str, str]) -> str:
 
 # Creation order by dependency (DOMA->...->SRVB). Activation is batched at the
 # end so order within a group (e.g. multiple DDLS) need not be perfect.
-CLONE_ORDER = ["DOMA", "DTEL", "PROG", "STRU", "TABL", "DDLS", "DDLX", "DCLS",
-               "INTF", "CLAS", "BDEF", "SRVD", "SRVB"]
-
-# Types that can only be created as a shell (content not copied) -> skip in v1.
-SKIP_CLONE_TYPES = {"DTEL", "DOMA"}
+CLONE_ORDER = ["DOMA", "DTEL", "PROG", "STRU", "TABL", "TTYP", "DDLS", "DDLX",
+               "DCLS", "INTF", "CLAS", "BDEF", "SRVD", "SRVB"]
 
 
 def clone_short_type(node_type: str) -> str:
@@ -152,7 +149,9 @@ def object_root_path(object_type: str, name: str,
         return f"/sap/bc/adt/businessservices/bindings/{low}"
     if ot == "MSAG":
         return f"/sap/bc/adt/messageclass/{low}"
-    if ot in ("DTEL", "DOMA"):
+    if ot == "DEVC":
+        return f"/sap/bc/adt/packages/{low}"
+    if ot in XML_DOC_TYPES:
         return f"{CREATE_TYPES[ot][0]}/{low}"
     if ot not in OBJECT_PATHS:
         raise ValueError(f"invalid object_type {object_type!r}")
@@ -164,7 +163,8 @@ def object_root_path(object_type: str, name: str,
 def artifact_uri(root_path: str, role: str) -> str:
     """Source URI of one role of an object: "main" or a class include."""
     if role == "main":
-        return f"{root_path}/source/main"
+        # An XML-document object (DOMA/DTEL/TTYP) is its own source.
+        return root_path if xml_doc_type(root_path) else f"{root_path}/source/main"
     return f"{root_path}/includes/{role}"
 
 
@@ -1093,7 +1093,13 @@ def include_file_path(main_path: str, role: str) -> str:
 
 
 def normalize_source(text: str) -> str:
-    """Compare sources the way SAP stores them: LF, no trailing blanks."""
+    """Compare sources the way SAP stores them: LF, no trailing blanks.
+    An XML document drops the attributes SAP rewrites on every save or
+    activation, so only a real change alters its hash."""
+    if text.lstrip().startswith("<?xml"):
+        # Activation adds an atom:link to its log.
+        text = re.sub(r'\sadtcore:(?:changedAt|changedBy|version)="[^"]*"'
+                      r'|<atom:link\b[^>]*/>', "", text)
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     return "\n".join(line.rstrip() for line in lines).strip("\n")
 
@@ -2091,8 +2097,8 @@ CREATE_TYPES = {
     "DTEB": ("/sap/bc/adt/ddic/dteb/sources", "dteb:dtebSource",
              'xmlns:dteb="http://www.sap.com/adt/ddic/dtebsources"',
              "DTEB/DF", "application/vnd.sap.adt.ddic.dteb.v1+xml", True),
-    # DCLS = access control (CDS DCL source). DTEL/DOMA are property objects
-    # whose "source" is their XML document (XML_DOC_TYPES).
+    # DCLS = access control (CDS DCL source). DTEL/DOMA/TTYP are property
+    # objects whose "source" is their XML document (XML_DOC_TYPES).
     "DCLS": ("/sap/bc/adt/acm/dcl/sources", "dcl:dclSource",
              'xmlns:dcl="http://www.sap.com/adt/acm/dclsources"',
              "DCLS/DL", "application/*", True),
@@ -2102,26 +2108,49 @@ CREATE_TYPES = {
     "DOMA": ("/sap/bc/adt/ddic/domains", "domain:domain",
              'xmlns:domain="http://www.sap.com/dictionary/domain"',
              "DOMA/DD", "application/*", True),
+    # A package: built by ADTClient._package_body from its parent package.
+    "DEVC": ("/sap/bc/adt/packages", "pak:package",
+             'xmlns:pak="http://www.sap.com/adt/packages"',
+             "DEVC/K", "application/vnd.sap.adt.packages.v2+xml", False),
+    "MSAG": ("/sap/bc/adt/messageclass", "mc:messageClass",
+             'xmlns:mc="http://www.sap.com/adt/MessageClass"',
+             "MSAG/N", "application/vnd.sap.adt.mc.messageclass+xml", True),
+    "TTYP": ("/sap/bc/adt/ddic/tabletypes", "ttyp:tableType",
+             'xmlns:ttyp="http://www.sap.com/dictionary/tabletype"',
+             "TTYP/DA", "application/vnd.sap.adt.tabletype.v1+xml", True),
 }
 
 # Property objects read and written as one XML document at the object's own
 # URL (no /source/main), like Eclipse's domain editor (traced on VNEXT).
 XML_DOC_TYPES = {"DOMA": "application/vnd.sap.adt.domains.v2+xml",
-                 "DTEL": "application/vnd.sap.adt.dataelements.v2+xml"}
+                 "DTEL": "application/vnd.sap.adt.dataelements.v2+xml",
+                 "TTYP": "application/vnd.sap.adt.tabletype.v1+xml",
+                 "MSAG": "application/vnd.sap.adt.mc.messageclass+xml"}
 
 
-def with_text_language(xml: str, language: str) -> str:
-    """Add adtcore:masterLanguage / adtcore:language to the root element when
-    missing: without masterLanguage SAP saves a domain but silently drops its
-    fixed-value texts (seen on VNEXT); data element labels are texts too."""
+def xml_doc_type(root_path: str) -> str | None:
+    """Media type of an XML-document object (XML_DOC_TYPES) by its root
+    path, else None."""
+    coll = root_path.rsplit("/", 1)[0]
+    return next((ct for t, ct in XML_DOC_TYPES.items()
+                 if CREATE_TYPES[t][0] == coll), None)
+
+
+def with_root_attrs(xml: str, attrs: dict[str, str]) -> str:
+    """Add the adtcore attributes the root element lacks."""
     m = re.search(r"<(?![?!])[^>]*?(?=/?>)", xml)
     if not m:
         return xml
-    root = m.group(0)
-    extra = "".join(f' adtcore:{a}="{language}"'
-                    for a in ("masterLanguage", "language")
-                    if f"adtcore:{a}=" not in root)
+    extra = "".join(f' adtcore:{a}="{v}"' for a, v in attrs.items()
+                    if f"adtcore:{a}=" not in m.group(0))
     return xml[:m.end()] + extra + xml[m.end():]
+
+
+def with_text_language(xml: str, language: str) -> str:
+    """Without masterLanguage SAP saves a domain but silently drops its
+    fixed-value texts (seen on VNEXT); data element labels are texts too."""
+    return with_root_attrs(xml, {"masterLanguage": language,
+                                 "language": language})
 
 # Server-driven (form) objects: their source is JSON. Created like a blue
 # source, with the creation wizard's fields as additionalCreationProperties
@@ -3349,7 +3378,7 @@ class ADTClient:
         """POST one check-run with `source` as the artifact; return the
         parsed messages, or an error string."""
         return self._check_run(system, root_path, version,
-                               [(f"{root_path}/source/main", source)])
+                               [(artifact_uri(root_path, "main"), source)])
 
     def check_artifacts(self, system: System, object_type: str, name: str,
                         sources: dict[str, str],
@@ -3370,12 +3399,19 @@ class ADTClient:
 
     def _check_run(self, system: System, root_path: str, version: str,
                    artifacts: list[tuple[str, str]]) -> list[dict] | str:
+        # Sent as text/plain, a domain's XML fails with a bogus type conflict.
+        xml = xml_doc_type(root_path)
+        ctype = f"{xml or 'text/plain'}; charset=utf-8"
+        # A data element without changedAt makes the check-run dump (HTTP 500).
+        now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         parts = []
         for uri, text in artifacts:
+            if xml:
+                text = with_root_attrs(text, {"changedAt": now})
             encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
             parts.append(
                 f'<chkrun:artifact '
-                f'chkrun:contentType="text/plain; charset=utf-8" '
+                f'chkrun:contentType="{ctype}" '
                 f'chkrun:uri="{uri}">'
                 f'<chkrun:content>{encoded}</chkrun:content>'
                 f'</chkrun:artifact>')
@@ -3538,7 +3574,8 @@ class ADTClient:
         url = (f"{base_url(system.url)}{artifact_uri(root_path, role)}"
                f"?sap-client={system.client}&version={version}")
         return self._fetch_source(system, url,
-                                  f"{object_type.upper()} {name.upper()} {role}")
+                                  f"{object_type.upper()} {name.upper()} {role}",
+                                  xml_doc_type(root_path) or "text/plain")
 
     def inactive_objects(self, system: System) -> set[str] | str:
         """Lowercase URIs of the objects that are inactive on the system."""
@@ -5441,6 +5478,52 @@ class ADTClient:
                     return (child.text or "").strip()
         return "cloudDevelopment"
 
+    def _package_body(self, system: System, name: str, parent: str,
+                      description: str) -> str:
+        """Creation XML of a sub-package of parent, which lends it its
+        software component, transport layer and language version (as
+        Eclipse's wizard defaults them)."""
+        url = (f"{base_url(system.url)}{object_root_path('DEVC', parent)}"
+               f"?sap-client={system.client}")
+        src = self._fetch_source(system, url, f"package {parent.upper()}",
+                                 CREATE_TYPES["DEVC"][4])
+        if src.startswith("Error:"):
+            return src
+
+        def attr(tag: str, a: str) -> str:
+            m = re.search(rf'<pak:{tag}\b[^>]*\bpak:{a}="([^"]*)"', src)
+            return html.escape(m.group(1) if m else "", quote=True)
+        lang = system.language.upper()
+        desc = html.escape(description or name, quote=True)
+        # A new package of a local component (ZLOCAL, type J) cannot record
+        # changes; Eclipse sends false and no transport (traced on VNEXT).
+        record = ("false" if attr("softwareComponent", "type") == "J"
+                  else attr("attributes", "recordChanges") or "false")
+        # Unlike other objects, a package is refused without a responsible.
+        owner = html.escape(self.abap_user(system), quote=True)
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<pak:package xmlns:pak="http://www.sap.com/adt/packages" '
+            'xmlns:adtcore="http://www.sap.com/adt/core" '
+            f'adtcore:description="{desc}" adtcore:name="{name.upper()}" '
+            f'adtcore:type="DEVC/K" adtcore:language="{lang}" '
+            f'adtcore:masterLanguage="{lang}" adtcore:responsible="{owner}">\n'
+            f'  <adtcore:packageRef adtcore:name="{name.upper()}"/>\n'
+            '  <pak:attributes pak:packageType="development" '
+            f'pak:recordChanges="{record}" '
+            f'pak:languageVersion="{attr("attributes", "languageVersion")}"/>\n'
+            f'  <pak:superPackage adtcore:name="{parent.upper()}"/>\n'
+            '  <pak:applicationComponent pak:name="'
+            f'{attr("applicationComponent", "name")}"/>\n'
+            '  <pak:transport>\n'
+            '    <pak:softwareComponent pak:name="'
+            f'{attr("softwareComponent", "name")}"/>\n'
+            '    <pak:transportLayer pak:name="'
+            f'{attr("transportLayer", "name")}"/>\n'
+            '  </pak:transport>\n'
+            '  <pak:useAccesses/>\n  <pak:packageInterfaces/>\n'
+            '  <pak:subPackages/>\n</pak:package>')
+
     def _include_exists(self, system: System, root_url: str, inc: str) -> bool:
         url = f"{root_url}/includes/{inc}?sap-client={system.client}"
         try:
@@ -5869,7 +5952,7 @@ class ADTClient:
         path, root, ns, adt_type, content_type, source_capable = CREATE_TYPES[ot]
         if ot == "SRVB" and not service_definition:
             return "Error: SRVB requires service_definition"
-        if not transport:
+        if not transport and ot != "DEVC":
             # Creating into a change-recording package without a request makes
             # SAP open one and dump, leaving an inactive object behind.
             tc = self.transport_check(
@@ -5896,13 +5979,21 @@ class ADTClient:
         responsible = (system.username or "").upper()
         abap_language_version = self.package_abap_language_version(
             system, package)
-        body = build_creation_body(ot, name, package, description, responsible,
-                                   service_definition, binding_version,
-                                   language=system.language,
-                                   abap_language_version=abap_language_version,
-                                   behavior_definition=behavior_definition,
-                                   binding_category=category,
-                                   creation_properties=creation_properties)
+        if ot == "DEVC":
+            body = self._package_body(system, name, package, description)
+            if body.startswith("Error:"):
+                return body
+            if 'pak:recordChanges="false"' in body:
+                transport = None  # SAP refuses a request for such a package
+        else:
+            body = build_creation_body(
+                ot, name, package, description, responsible,
+                service_definition, binding_version,
+                language=system.language,
+                abap_language_version=abap_language_version,
+                behavior_definition=behavior_definition,
+                binding_category=category,
+                creation_properties=creation_properties)
         # Pin sap-language on the create URL so SAP writes the description in
         # system.language, matching adtcore:masterLanguage in the body. Without
         # it the description is written in the *session logon language*, which
@@ -5961,8 +6052,6 @@ class ADTClient:
             elif short in SDF_TYPES:
                 # Needs the type's own creation_properties, unknown here.
                 skipped.append((o, short, "type JSON: chưa hỗ trợ clone"))
-            elif short in SKIP_CLONE_TYPES:
-                skipped.append((o, short, "type chỉ tạo shell (v1)"))
             else:
                 cloneable.append((o, short))
 
@@ -6017,6 +6106,10 @@ class ADTClient:
                 ok += 1
 
         act = self.activate_many(target, created_refs)
+        if act.startswith("Error") and created_refs:
+            # One batch does not order DDIC dependencies (a TTYP failed on the
+            # DTEL activated with it); a second pass finds them active.
+            act = self.activate_many(target, created_refs)
         return ("\n".join(lines[1:]) + "\n--- Execute ---\n"
                 + "\n".join(results)
                 + f"\nActivate ({len(created_refs)} objects): {act}"
@@ -6087,6 +6180,11 @@ class ADTClient:
         src = self.get_source(source, short, name)
         if src.startswith("Error:"):
             return f"FAILED read source: {src}"
+        if short in XML_DOC_TYPES:
+            # Package and languages belong to the new object, not the source.
+            src = re.sub(r'<adtcore:packageRef[^>]*/>'
+                         r'|\sadtcore:(?:masterLanguage|language)="[^"]*"',
+                         "", src)
         shell = self.create_object(target, short, new, package, desc,
                                    transport=transport)
         if not shell.startswith("OK"):

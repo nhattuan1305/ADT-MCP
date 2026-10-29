@@ -1,6 +1,6 @@
 ---
 name: sap-adt-update-source
-description: Overwrite the full source of an existing ABAP object on SAP (CLAS main, PROG, INTF, INCL, DDLS, DDLX, BDEF, SRVD, TABL, VIEW, STRU, CDS DRTY / DSFD / DRAS / DTEB, function module, a JSON-based object, or a domain / data element DOMA / DTEL as XML) and activate it. Use when the user asks to change, fix, rewrite or save code of one existing object, or to add a determination/validation/action line to a BDEF. Prefer update_class_include for one class include (RAP handler logic), push_local for a multi-object case folder, create_object for new objects. Tool `update_source` of the sap-adt MCP server.
+description: Overwrite the full source of an existing ABAP object on SAP (CLAS main, PROG, INTF, INCL, DDLS, DDLX, BDEF, SRVD, TABL, VIEW, STRU, CDS DRTY / DSFD / DRAS / DTEB, function module, a JSON-based object, or a domain / data element / table type / message class DOMA / DTEL / TTYP / MSAG as XML) and activate it. Use when the user asks to change, fix, rewrite or save code of one existing object, or to add a determination/validation/action line to a BDEF. Prefer update_class_include for one class include (RAP handler logic), push_local for a multi-object case folder, create_object for new objects. Tool `update_source` of the sap-adt MCP server.
 ---
 
 # update_source
@@ -32,9 +32,10 @@ update_source(system, object_type, name, source, transport=None,
               function_group=None, activate=True)
 ```
 
-- `source`: the complete new source, not a diff. DOMA / DTEL: the full XML
-  as `get_source` returns it; a fixed value left out is deleted. Format:
-  `sap-adt-create-object/references/ddic-xml.md`.
+- `source`: the complete new source, not a diff. DOMA / DTEL / TTYP: the full
+  XML as `get_source` returns it; a fixed value left out is deleted. MSAG:
+  XML of the messages to add or change; others stay (`get_source` shows MSAG
+  as text). Format: `sap-adt-create-object/references/ddic-xml.md`.
 - `transport`: left out = the request the object is already recorded in
   (SAP returns it when the object is locked).
 - `function_group`: for a function module.

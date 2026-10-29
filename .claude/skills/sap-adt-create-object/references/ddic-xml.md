@@ -1,6 +1,6 @@
-# Domain (DOMA) and data element (DTEL) XML
+# Domain (DOMA), data element (DTEL), table type (TTYP) and message class (MSAG) XML
 
-Neither has a text source. `get_source("DOMA" | "DTEL", …)` returns the XML document;
+Neither has a text source. `get_source("DOMA" | "DTEL" | "TTYP", …)` returns the XML document;
 `create_object` / `update_source` take the same document as `source`. Easiest:
 read an existing one, change the content part, write it back.
 
@@ -104,3 +104,70 @@ Stricter than a domain: every element below is required, in this order.
 
 Tried on a test tenant: a data element on a Z domain and one on CHAR 20, both
 with four labels.
+
+## Table type
+
+Strict like a data element: every element below, in this order.
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<ttyp:tableType xmlns:ttyp="http://www.sap.com/dictionary/tabletype"
+                xmlns:adtcore="http://www.sap.com/adt/core"
+                adtcore:name="ZDEMO_STATUS_T" adtcore:type="TTYP/DA"
+                adtcore:description="Demo status table">
+  <ttyp:rowType>
+    <ttyp:typeKind>dictionaryType</ttyp:typeKind>
+    <ttyp:typeName>ZDEMO_STATUS</ttyp:typeName>
+    <ttyp:builtInType>
+      <ttyp:dataType/><ttyp:length>0</ttyp:length><ttyp:decimals>0</ttyp:decimals>
+    </ttyp:builtInType>
+    <ttyp:rangeType/>
+  </ttyp:rowType>
+  <ttyp:initialRowCount>0</ttyp:initialRowCount>
+  <ttyp:accessType>sorted</ttyp:accessType>
+  <ttyp:primaryKey>
+    <ttyp:definition>rowType</ttyp:definition>
+    <ttyp:kind>unique</ttyp:kind>
+    <ttyp:components/>
+    <ttyp:alias/>
+  </ttyp:primaryKey>
+  <ttyp:secondaryKeys><ttyp:allowed>notSpecified</ttyp:allowed></ttyp:secondaryKeys>
+</ttyp:tableType>
+```
+
+- `typeKind`: `dictionaryType` (a DTEL, structure or table in `typeName`),
+  `predefinedAbapType` (fill `builtInType`), or the reference / range kinds
+  listed in the `valueHelps` block that `get_source` returns (read-only, leave
+  it out when writing).
+- `accessType`: `standard`, `sorted`, `hashed`, `index`. `definition`:
+  `standard`, `rowType`, `keyComponents`, `empty`, `notSpecified`; `kind`:
+  `unique`, `nonUnique`, `notSpecified`.
+- New tables start as CHAR 1 rows until the XML is written.
+
+Tried on a test tenant: a sorted table with a unique row-type key over a Z
+data element. Key components (`keyComponents`) and secondary keys untried.
+
+## Message class
+
+`get_source("MSAG", …)` shows the messages as a text list; writing takes this
+XML. A message in the XML is added or replaced; one left out stays as it is
+(deleting a message is not supported).
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass"
+                 xmlns:adtcore="http://www.sap.com/adt/core"
+                 adtcore:name="ZDEMO_MSG" adtcore:type="MSAG/N"
+                 adtcore:description="Demo messages">
+  <mc:messages mc:msgno="001" mc:msgtext="Order &amp;1 not found"
+               mc:selfexplainatory="true"/>
+  <mc:messages mc:msgno="002" mc:msgtext="Status is invalid"
+               mc:selfexplainatory="true"/>
+</mc:messageClass>
+```
+
+- `msgno` is three digits; `&1`…`&4` are placeholders, escaped as `&amp;1`.
+- Up to 73 characters per text.
+
+Tried on a test tenant: created a message class with two messages, then
+changed one and added one.

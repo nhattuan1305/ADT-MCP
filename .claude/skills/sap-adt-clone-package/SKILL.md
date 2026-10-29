@@ -29,7 +29,8 @@ clone_package(system, source_package, target_package,
               target_system=None, suffix="_VN", dry_run=True, transport=None)
 ```
 
-- `target_package`: must already exist.
+- `target_package`: must already exist; create it with
+  `create_object(object_type="DEVC", package=<parent>)`.
 - `target_system`: left out = same system.
 - `suffix`: appended to every cloned name (default `_VN`; pass your own).
 - `transport`: for a transportable target package.
@@ -48,9 +49,11 @@ clone_package("DEV-100", "ZDEMO", "ZDEMO_COPY", suffix="_C",
   name, so a name that gets too long with the suffix is visible there.
 - SRVB keeps its binding type (OData V2 / V4, UI or Web API) and points at the
   cloned SRVD. Publish it afterwards with `publish_service_binding`.
-- Skipped, and listed as skipped in the plan: DTEL / DOMA (only an empty shell
-  could be created), and JSON-based types (SAJC, APLO, NROB…), since each needs
-  its own wizard fields. Create those with `create_object(creation_properties=…)`.
+- DOMA / DTEL / TTYP are copied with their content (type, labels, fixed
+  values, row type); references between them get the new names.
+- Skipped, and listed as skipped in the plan: JSON-based types (SAJC, APLO,
+  NROB…), since each needs its own wizard fields. Create those with
+  `create_object(creation_properties=…)`.
 
 ## Related
 
