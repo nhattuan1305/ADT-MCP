@@ -5,6 +5,7 @@ import threading
 
 import anyio
 import httpx
+import pytest
 
 from adt_mcp import debugger as dbg
 from adt_mcp import server
@@ -440,6 +441,30 @@ def test_debug_variables_names_the_ones_not_found(tmp_path):
                                          "names": ["lv_a", "lv_typo"]})
     assert out.splitlines() == ["LV_A = 1  [I]",
                                 "not found (not in scope at this line?): lv_typo"]
+
+
+def test_set_variable_sends_the_value_then_reads_it_back():
+    calls = []
+
+    class Session:
+        def post(self, path, **kw):
+            calls.append(kw)
+            if kw["params"]["method"] == "getVariables":
+                return httpx.Response(200, content=(
+                    b"<asx:abap xmlns:asx='http://www.sap.com/abapxml'>"
+                    b"<asx:values><DATA><STPDA_ADT_VARIABLE><ID>LV_A</ID>"
+                    b"<NAME>LV_A</NAME><VALUE>42</VALUE><DECLARED_TYPE_NAME>I"
+                    b"</DECLARED_TYPE_NAME></STPDA_ADT_VARIABLE></DATA>"
+                    b"</asx:values></asx:abap>"))
+            return httpx.Response(200)
+
+    rows = dbg.set_variable(Session(), " lv_a ", "42")
+    assert calls[0]["params"] == {"method": "setVariableValue",
+                                  "variableName": "LV_A"}
+    assert calls[0]["body"] == "42"
+    assert dbg.format_variables(rows) == "LV_A = 42  [I]"
+    with pytest.raises(ValueError):
+        dbg.set_variable(Session(), " ", "1")
 
 
 # --- #12 create_object RESULT_JSON ----------------------------------------------

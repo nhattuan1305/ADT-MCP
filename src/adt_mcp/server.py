@@ -1485,6 +1485,24 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             return text or dbg.format_variables(rows)
         return await _in_thread(work)
 
+    @tool("debug_set_variable")
+    async def debug_set_variable(system: str, name: str, value: str) -> str:
+        """Change one variable at the current stop, e.g. name="lv_total",
+        value="42"; the run continues with the new value. Returns the value
+        SAP now holds (converted to the variable's type)."""
+        def work():
+            sys, err = _debug_system(system)
+            if err:
+                return err
+            missing = debug_manager.require_attached(sys)
+            if missing:
+                return missing
+            rows = debug_manager.run_attached(
+                sys, lambda s: dbg.set_variable(s, name, value))
+            return "OK: " + dbg.format_variables(rows) if rows else \
+                dbg.format_variables(rows)
+        return await _in_thread(work)
+
     @tool("debug_watchpoint")
     async def debug_watchpoint(system: str, variable: str = "",
                                condition: str = "") -> str:

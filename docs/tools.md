@@ -1,6 +1,6 @@
 # Tools
 
-The server offers **63 tools**. How and when to use each one is in its skill:
+The server offers **64 tools**. How and when to use each one is in its skill:
 `.claude/skills/sap-adt-<tool>/SKILL.md` (`get_source` →
 [sap-adt-get-source](../.claude/skills/sap-adt-get-source/SKILL.md)). This
 page is only the index and the conventions shared by all tools.
@@ -75,6 +75,7 @@ Marks:
 | | `debug_attach` | debug |
 | | `debug_stack` | debug |
 | | `debug_variables` | debug |
+| | `debug_set_variable` | debug |
 | | `debug_watchpoint` | debug |
 | | `debug_step` | debug |
 | | `debug_detach` | debug |

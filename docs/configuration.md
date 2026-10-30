@@ -89,7 +89,7 @@ How to debug: [debugging.md](debugging.md).
 
 Tool schemas are sent to the model on every turn. `ADT_MCP_TOOLS=core`
 exposes only the 20 tools marked **core** in [tools.md](tools.md); the
-default `full` exposes all 63, including the debugger.
+default `full` exposes all 64, including the debugger.
 
 ```bash
 ADT_MCP_TOOLS=core python -m adt_mcp

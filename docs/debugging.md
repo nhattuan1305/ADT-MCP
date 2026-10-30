@@ -20,6 +20,8 @@ debug_clear_breakpoints
 `debug_variables` needs explicit names, so read the source first. There is
 no working "list what is in scope" call on this platform:
 `getChildVariables` answers with `ME` alone whatever parent it is asked for.
+`debug_set_variable` changes one of them at the stop; the run then goes on
+with the new value.
 
 Two things follow from how SAP works, not from choices made here:
 

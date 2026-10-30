@@ -411,6 +411,19 @@ def get_variables(session: DebugSession, names: list[str]) -> list[dict]:
     return _parse_variables(resp.content)
 
 
+def set_variable(session: DebugSession, name: str, value: str) -> list[dict]:
+    """Change a variable at the current stop; return it as SAP now holds it."""
+    clean = (name or "").strip().upper()
+    if not clean:
+        raise ValueError("need a variable name, e.g. 'LV_TOTAL'")
+    session.post(BASE, stateful=True, accept="*/*", content_type="text/plain",
+                 params={"method": "setVariableValue", "variableName": clean},
+                 body=value if value is not None else "",
+                 action=f"set variable {clean}")
+    # Read back: SAP converts the text to the variable's type (or truncates it).
+    return get_variables(session, [clean])
+
+
 def parse_watchpoints(data: bytes) -> list[dict]:
     out = []
     for el in _iter_named(data, "watchpoint"):

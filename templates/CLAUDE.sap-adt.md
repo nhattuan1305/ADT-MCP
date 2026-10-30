@@ -79,6 +79,7 @@ Cách dùng từng tool (khi nào dùng, tham số, bẫy) nằm trong skill
 | Message lỗi phát sinh ở dòng nào | `debug_break_on(message_id=…)` → chạy → `debug_attach` → `debug_stack` | |
 | Exception từ đâu ra | `debug_break_on(exception=…)` | |
 | Biến bị đổi giá trị ở đâu | breakpoint → `debug_watchpoint(variable=…)` → `debug_step("stepContinue")` | |
+| Thử nhánh khác mà không sửa code | breakpoint → `debug_set_variable(name=…, value=…)` → `debug_step` | Hỏi trước: giá trị mới có thể được lưu thật |
 | Chậm vì đâu | `trace_start` → chạy → `trace_list` → `trace_analyze`; SQL: `sql_trace` | ST05 xem trong app Fiori (link trong reply) |
 | Tham số của job class | `get_job_catalog(class)` → `run_http` GET job service | |
 | Code đã đúng chưa | `syntax_check(source=…)` trước khi ghi → `run_unit_tests` → `run_atc` trước transport | |
@@ -164,6 +165,7 @@ Cách dùng từng tool (khi nào dùng, tham số, bẫy) nằm trong skill
 - `debug_attach` — attach vào debuggee đã `caught`.
 - `debug_stack` — call stack tại điểm dừng.
 - `debug_variables` — giá trị biến (phải đưa tên; hỗ trợ `-field`, `[n]`, `->attr`).
+- `debug_set_variable` **[hỏi]** — đổi giá trị một biến tại điểm dừng; code chạy tiếp với giá trị mới.
 - `debug_watchpoint` — dừng khi biến đổi; bỏ trống `variable` để xem danh sách.
 - `debug_step` — `stepOver` / `stepInto` / `stepReturn` / `stepContinue` / `stepRunToLine` / `stepJumpToLine`.
 - `debug_detach` — thả debuggee chạy tiếp; trả output của lần chạy đang chờ.
