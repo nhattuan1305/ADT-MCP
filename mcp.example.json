@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "sap-adt": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["-m", "adt_mcp"],
+      "env": { "ADT_MCP_TRANSPORT": "stdio", "PYTHONUTF8": "1" }
+    }
+  }
+}

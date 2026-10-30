@@ -6,6 +6,7 @@ All optional.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
+| `ADT_MCP_TRANSPORT` | `http` | `stdio`: the client starts the server and talks over stdin/stdout. No port, no web admin, one server per client window (see [README](../README.md#stdio-let-the-client-start-the-server)) |
 | `ADT_MCP_PORT` | `8765` | Port for MCP + web admin (`run.bat` follows it) |
 | `ADT_MCP_HOME` | the checkout | Folder holding `systems.json`, `web/`, `cookies/` |
 | `ADT_MCP_SYSTEMS` | `<home>/systems.json` | Explicit path to the systems config |

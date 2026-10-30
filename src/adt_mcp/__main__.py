@@ -1,4 +1,8 @@
-"""Entry point: `python -m adt_mcp` runs MCP + web admin on one port."""
+"""Entry point: `python -m adt_mcp` runs MCP + web admin on one port.
+
+ADT_MCP_TRANSPORT=stdio speaks MCP over stdin/stdout instead, so a client can
+start the server itself: no port, no web admin, logs on stderr.
+"""
 import atexit
 import logging
 import os
@@ -38,15 +42,25 @@ def configure_logging() -> None:
 
 def main() -> None:
     configure_logging()
-    port = int(os.environ.get("ADT_MCP_PORT", "8765"))
+    transport = os.environ.get("ADT_MCP_TRANSPORT", "http").strip().lower()
+    if transport not in ("http", "stdio"):
+        # A typo must not silently start the HTTP server: a stdio client
+        # would then wait forever for a reply that never comes.
+        raise SystemExit(
+            f"ADT_MCP_TRANSPORT={transport!r}: use 'http' or 'stdio'")
 
     registry = SystemRegistry(systems_path())
     adt = ADTClient(httpx.Client(timeout=30.0, verify=True))
     mcp = build_server(registry, adt)
-    mcp.settings.port = port
-    mcp.settings.host = "127.0.0.1"
-    logging.getLogger("adt_mcp").info(
-        "ADT MCP on http://127.0.0.1:%s  (MCP at /mcp, admin at /)", port)
+    log = logging.getLogger("adt_mcp")
+    if transport == "stdio":
+        log.info("ADT MCP on stdio (no web admin), config %s", systems_path())
+    else:
+        port = int(os.environ.get("ADT_MCP_PORT", "8765"))
+        mcp.settings.port = port
+        mcp.settings.host = "127.0.0.1"
+        log.info("ADT MCP on http://127.0.0.1:%s  (MCP at /mcp, admin at /)",
+                 port)
 
     # Shutdown must delete every external breakpoint this server set and release
     # any debuggee still stopped. A leftover breakpoint pops the debugger open
@@ -57,10 +71,12 @@ def main() -> None:
     if manager is not None:
         atexit.register(manager.close_all)
     try:
-        mcp.run(transport="streamable-http")
+        mcp.run(transport="stdio" if transport == "stdio"
+                else "streamable-http")
     except KeyboardInterrupt:
         # Uvicorn has already shut down cleanly; it re-raises the captured
-        # Ctrl+C afterwards, which would only print a traceback.
+        # Ctrl+C afterwards, which would only print a traceback. In stdio
+        # mode a client normally just closes stdin and run() returns.
         pass
     finally:
         if manager is not None:

@@ -41,7 +41,7 @@ def stale_note(started: float, folder: str) -> str:
     since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started))
     return (f"\nWARNING: server code changed after this process started "
             f"({since}): {', '.join(changed)} — restart the server "
-            f"(run.bat) to load it.")
+            f"(run.bat, or reconnect a stdio client) to load it.")
 
 
 def format_systems(systems: list[System]) -> str:

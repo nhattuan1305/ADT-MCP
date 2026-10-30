@@ -63,6 +63,44 @@ Add to `.mcp.json`:
 }
 ```
 
+### Stdio: let the client start the server
+
+With `ADT_MCP_TRANSPORT=stdio` the client starts the server when a session
+opens and stops it when the session closes, so `run.bat` is not needed.
+Install the package once (`python -m pip install -e .`, or
+`install.bat --no-venv`) so `python -m adt_mcp` runs from any folder;
+`systems.json` is still read from this checkout. Then copy
+[mcp.example.json](mcp.example.json) to the other project's `.mcp.json`, or
+merge its `mcpServers` entry into it:
+
+```json
+{
+  "mcpServers": {
+    "sap-adt": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["-m", "adt_mcp"],
+      "env": { "ADT_MCP_TRANSPORT": "stdio", "PYTHONUTF8": "1" }
+    }
+  }
+}
+```
+
+With the default `install.bat` (a `.venv`), set `"command"` to the full path
+of `.venv\Scripts\python.exe` instead.
+
+- No port and no web admin. Add systems and log in once with `run.bat`
+  first; the stdio server reads the same `systems.json` and `cookies/`.
+- Config, cookies and `web/` are found from the checkout, not from the
+  folder the client starts in. Relative paths given to tools (`to_file`,
+  `push_local` `dir`, `out_dir`) are relative to that folder, i.e. the
+  client's project.
+- Each client window starts its own server. Breakpoints and debug sessions
+  belong to that window and are cleaned up when it closes.
+- Logs go to stderr; stdout carries only MCP.
+- Code changes in `src/` take effect when the client restarts the server
+  (e.g. `/mcp` → reconnect in Claude Code).
+
 ### Skills: one per tool
 
 [.claude/skills/](.claude/skills/) holds one Agent Skill per MCP tool

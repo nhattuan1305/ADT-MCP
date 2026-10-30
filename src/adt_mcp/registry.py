@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass, asdict
 from urllib.parse import urlsplit
 
+from .paths import project_root
+
 
 def default_api_url(url: str) -> str | None:
     """The inbound-API host of an S/4HANA Cloud system: its own host plus
@@ -60,7 +62,10 @@ class System:
             auth=d.get("auth", "basic"),
             username=d.get("username"),
             password=d.get("password"),
-            cookie_file=d.get("cookie_file"),
+            # Relative to the checkout, not the folder the server started in:
+            # a stdio client starts it from its own project folder.
+            cookie_file=(os.path.join(project_root(), d["cookie_file"])
+                         if d.get("cookie_file") else None),
             cookie_string=d.get("cookie_string"),
             allow_write=d.get("allow_write", False),
             write_packages=d.get("write_packages"),
