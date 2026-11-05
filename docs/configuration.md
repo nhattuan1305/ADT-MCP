@@ -8,7 +8,7 @@ All optional.
 | --- | --- | --- |
 | `ADT_MCP_TRANSPORT` | `http` | `stdio`: the client starts the server and talks over stdin/stdout. No port, no web admin, one server per client window (see [README](../README.md#stdio-let-the-client-start-the-server)) |
 | `ADT_MCP_PORT` | `8765` | Port for MCP + web admin (`run.bat` follows it) |
-| `ADT_MCP_HOME` | the checkout | Folder holding `systems.json`, `web/`, `cookies/` |
+| `ADT_MCP_HOME` | the checkout | Folder holding `systems.json` and `cookies/` (`~` allowed; the plugin uses `~/.adt-mcp`). `web/` still comes from the checkout when it has one |
 | `ADT_MCP_SYSTEMS` | `<home>/systems.json` | Explicit path to the systems config |
 | `ADT_MCP_TOOLS` | `full` | `core` exposes only the essential tools (see [Token economy](#token-economy)) |
 | `ADT_MCP_BROWSER` | `chrome` | Browser channel for cookie login (`msedge`/`chromium`) |
@@ -16,7 +16,9 @@ All optional.
 | `ADT_MCP_FILES` | `on` | `off` on a server that runs on another machine (phone, VPS): `to_file`/`to_dir`, `push_local`, `data_preview_batch` `file`/`out_dir`/`out` are refused with the inline alternative, because a path there names the server's disk, never the caller's |
 
 Set `ADT_MCP_HOME` when the package is installed non-editable or run as a
-service from another working directory.
+service from another working directory. A running server re-reads
+`systems.json` when the file changes, so a web admin in another process
+(e.g. the plugin's `/adt-mcp:admin`) can add systems without a restart.
 
 ## Systems (`systems.json`)
 

@@ -15,8 +15,9 @@
 - Message class / log của dự án: `<ZDEMO_MSG>`
 
 Cách dùng từng tool (khi nào dùng, tham số, bẫy) nằm trong skill
-`sap-adt-<tool>` (thư mục `.claude/skills/` của repo adt-mcp, copy vào
-`.claude/skills/` của project). File này chỉ giữ bối cảnh dự án và quy tắc.
+`sap-adt-<tool>` (cài plugin `adt-mcp`, hoặc copy thư mục `.claude/skills/`
+của repo adt-mcp vào `.claude/skills/` của project). File này chỉ giữ bối
+cảnh dự án và quy tắc.
 
 ## 2. Quy tắc an toàn (bắt buộc)
 

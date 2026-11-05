@@ -6,6 +6,10 @@ MCP endpoint (`/mcp`) and the web admin (`/`).
 
 ## Install (Windows)
 
+Only want to use the tools from Claude Code? Install the
+[plugin](#claude-code-plugin-no-clone-needed) instead: no clone, no
+`install.bat`.
+
 ```bat
 git clone https://github.com/nhattuan1305/ADT-MCP adt-mcp
 cd adt-mcp
@@ -111,13 +115,51 @@ of `.venv\Scripts\python.exe` instead.
 
 [.claude/skills/](.claude/skills/) holds one Agent Skill per MCP tool
 (`sap-adt-<tool>/SKILL.md`): when to use the tool, how to call it, its
-gotchas. Claude Code loads them automatically inside this repo. To use them
-in another project, copy the folders into that project's `.claude/skills/`
-(or into `~/.claude/skills/` for every project):
+gotchas. Claude Code loads them automatically inside this repo. For other
+projects, install the plugin below, or copy the folders into that project's
+`.claude/skills/` (or `~/.claude/skills/` for every project):
 
 ```bat
 xcopy /E /I .claude\skills\sap-adt-* <project>\.claude\skills\
 ```
+
+### Claude Code plugin: no clone needed
+
+This repo is also a Claude Code plugin. It brings the code, starts the
+server itself (stdio) and adds every `sap-adt-*` skill, in every project.
+The only prerequisite is [uv](https://docs.astral.sh/uv/); it downloads
+Python and the packages on first use.
+
+```powershell
+powershell -c "irm https://astral.sh/uv/install.ps1 | iex"   # once, then reopen Claude Code
+```
+
+In Claude Code:
+
+```
+/plugin marketplace add nhattuan1305/ADT-MCP
+/plugin install adt-mcp@adt-mcp
+/adt-mcp:admin
+```
+
+`/adt-mcp:admin` opens the web admin on http://127.0.0.1:8766 to add the
+SAP systems and log in. The first start takes a minute or two (package
+download).
+
+- Config and cookies live in `~/.adt-mcp/` (`systems.json`, `cookies/`), so
+  plugin updates keep them. Copying a `systems.json` and `cookies/` there
+  from another machine works too.
+- Systems added in the admin are seen by the running server without a
+  restart. If the server failed to start before the first download
+  finished, reconnect it in `/mcp`.
+- Skills appear as `adt-mcp:sap-adt-<tool>`; the server as
+  `plugin:adt-mcp:sap-adt`. Do not also keep a `sap-adt` entry in the
+  project's `.mcp.json`: the tools would load twice.
+- Each Claude Code window runs its own server, so debug sessions are per
+  window (see the stdio notes above).
+- Get new commits from GitHub: `/plugin marketplace update adt-mcp`.
+- Working on the server code itself: clone and use `install.bat` /
+  `run.bat` as above instead.
 
 ### Project context for the agent
 

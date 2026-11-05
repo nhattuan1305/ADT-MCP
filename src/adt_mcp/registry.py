@@ -103,25 +103,45 @@ class SystemRegistry:
     def __init__(self, path: str):
         self._path = path
         self._systems: dict[str, System] = {}
+        self._mtime: float | None = None
         self._load()
 
     def _load(self) -> None:
         if not os.path.exists(self._path):
             return
+        mtime = os.path.getmtime(self._path)
         with open(self._path, encoding="utf-8") as f:
             raw = json.load(f)
         self._systems = {name: System.from_dict(name, d)
                          for name, d in raw.items()}
+        self._mtime = mtime
+
+    def _reload_if_changed(self) -> None:
+        # Another process (the web admin next to a stdio server) may have
+        # edited the file; pick that up instead of needing a restart.
+        try:
+            mtime = os.path.getmtime(self._path)
+        except OSError:
+            return
+        if mtime != self._mtime:
+            try:
+                self._load()
+            except ValueError:
+                pass  # half-written by the other process; keep the old copy
 
     def _save(self) -> None:
         raw = {s.name: s.to_dict() for s in self._systems.values()}
+        os.makedirs(os.path.dirname(os.path.abspath(self._path)), exist_ok=True)
         with open(self._path, "w", encoding="utf-8") as f:
             json.dump(raw, f, indent=2, ensure_ascii=False)
+        self._mtime = os.path.getmtime(self._path)
 
     def list(self) -> list[System]:
+        self._reload_if_changed()
         return list(self._systems.values())
 
     def get(self, name: str) -> System:
+        self._reload_if_changed()
         try:
             return self._systems[name]
         except KeyError:
@@ -132,9 +152,11 @@ class SystemRegistry:
             raise
 
     def upsert(self, system: System) -> None:
+        self._reload_if_changed()
         self._systems[system.name] = system
         self._save()
 
     def delete(self, name: str) -> None:
+        self._reload_if_changed()
         self._systems.pop(name, None)
         self._save()

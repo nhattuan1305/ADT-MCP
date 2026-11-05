@@ -1,0 +1,23 @@
+{
+  "name": "adt-mcp",
+  "description": "SAP ABAP via ADT: starts the adt-mcp server for Claude Code and adds one skill per tool",
+  "author": { "name": "nhatpd" },
+  "repository": "https://github.com/nhattuan1305/ADT-MCP",
+  "license": "MIT",
+  "keywords": ["sap", "abap", "adt", "mcp"],
+  "skills": "./.claude/skills/",
+  "mcpServers": {
+    "sap-adt": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "--no-project", "--quiet",
+               "--with-editable", "${CLAUDE_PLUGIN_ROOT}[refresh]",
+               "python", "-m", "adt_mcp"],
+      "env": {
+        "ADT_MCP_TRANSPORT": "stdio",
+        "ADT_MCP_HOME": "~/.adt-mcp",
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

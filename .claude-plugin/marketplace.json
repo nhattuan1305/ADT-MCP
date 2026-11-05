@@ -1,0 +1,8 @@
+{
+  "name": "adt-mcp",
+  "owner": { "name": "nhatpd" },
+  "metadata": { "description": "SAP ADT MCP server for Claude Code" },
+  "plugins": [
+    { "name": "adt-mcp", "source": "./" }
+  ]
+}
