@@ -126,36 +126,108 @@ xcopy /E /I .claude\skills\sap-adt-* <project>\.claude\skills\
 ### Claude Code plugin: no clone needed
 
 This repo is also a Claude Code plugin. It brings the code, starts the
-server itself (stdio) and adds every `sap-adt-*` skill, in every project.
-Nothing needs to be installed first. In Claude Code:
+server itself (stdio) and adds every `sap-adt-*` skill. Nothing needs to be
+installed first. Every step below is typed in Claude Code unless noted.
+
+**1. Add the marketplace**
 
 ```
 /plugin marketplace add nhattuan1305/ADT-MCP
+```
+
+While the repo is private, name your GitHub account in the URL, or git
+fails with "Cannot prompt because user interactivity has been disabled":
+
+```
+/plugin marketplace add https://<github-user>@github.com/nhattuan1305/ADT-MCP.git
+```
+
+**2. Install the plugin**
+
+```
 /plugin install adt-mcp@adt-mcp
+```
+
+Pick a scope when asked:
+
+- *user*: you, in every project on this machine;
+- *project*: written to `.claude/settings.json`, so everyone who clones that
+  project is offered the plugin;
+- *local*: you, in this project only (`.claude/settings.local.json`, not
+  committed). Same as `claude plugin install adt-mcp@adt-mcp --scope local`.
+
+Then restart Claude Code.
+
+**3. Set up the machine**
+
+```
 /adt-mcp:admin
 ```
 
-`/adt-mcp:admin` checks the machine and asks before installing what is
-missing: [uv](https://docs.astral.sh/uv/) (it downloads Python and the
-packages), and a browser for SAP login only when neither Chrome nor Edge
-works. Then it opens the web admin on http://127.0.0.1:8766 to add the SAP
-systems and log in. The first run takes a minute or two (downloads). If uv
-was installed by it, restart Claude Code once.
+It checks the machine and asks before installing what is missing:
+[uv](https://docs.astral.sh/uv/) (it downloads Python and the packages),
+and a browser for SAP login only when neither Chrome nor Edge works. Then it
+opens the web admin on http://127.0.0.1:8766. The first run takes a minute
+or two (downloads). If it installed uv, restart Claude Code once.
 
-- Config and cookies live in `~/.adt-mcp/` (`systems.json`, `cookies/`), so
-  plugin updates keep them. Copying a `systems.json` and `cookies/` there
-  from another machine works too.
-- Systems added in the admin are seen by the running server without a
-  restart. If the server failed to start before the first download
-  finished, reconnect it in `/mcp`.
-- Skills appear as `adt-mcp:sap-adt-<tool>`; the server as
+**4. Add the SAP systems** in the web admin
+
+- "Thêm system": name, client, tenant URL, language.
+- Choose Browser login or User / Password, press "Đăng nhập & lưu".
+- To change code or debug, open Edit and turn on `allow_write` /
+  `allow_debug` (and the packages it may write to).
+
+**5. Connect**: run `/mcp`. If `plugin:adt-mcp:sap-adt` shows failed (it
+started before the first download finished), reconnect it. New systems are
+picked up without a restart.
+
+**6. Check**: ask Claude to run `check_connection`. Each system should
+answer with its ABAP user.
+
+The web admin can be stopped afterwards; the tools keep working. Run
+`/adt-mcp:admin` again to add a system or log in again when a cookie
+expires.
+
+Notes:
+
+- Config and cookies live in `~/.adt-mcp/` (`systems.json`, `cookies/`) for
+  the whole machine, whatever the scope. Plugin updates keep them; copying a
+  `systems.json` and `cookies/` there from another machine works too.
+- Skills appear as `adt-mcp:sap-adt-<tool>`, the server as
   `plugin:adt-mcp:sap-adt`. Do not also keep a `sap-adt` entry in the
-  project's `.mcp.json`: the tools would load twice.
+  project's `.mcp.json` (this repo has one): the tools would load twice.
 - Each Claude Code window runs its own server, so debug sessions are per
   window (see the stdio notes above).
-- Get new commits from GitHub: `/plugin marketplace update adt-mcp`.
+- Update to the latest commit: `/plugin marketplace update adt-mcp`. A
+  private repo is not updated in the background.
 - Working on the server code itself: clone and use `install.bat` /
   `run.bat` as above instead.
+
+#### Uninstall
+
+1. Stop the web admin if it is running (end its background task, or close
+   the session that started it).
+2. Remove the plugin, with the scope it was installed in:
+
+   ```
+   /plugin uninstall adt-mcp@adt-mcp
+   ```
+
+   or `claude plugin uninstall adt-mcp@adt-mcp --scope local` (`user`,
+   `project`). Restart Claude Code.
+3. Remove the marketplace, if no other plugin comes from it:
+
+   ```
+   /plugin marketplace remove adt-mcp
+   ```
+
+4. Optional: delete `~/.adt-mcp` to remove the saved systems, passwords and
+   cookies. Keep it if you may install again; it is not removed by the steps
+   above.
+
+   ```powershell
+   Remove-Item -Recurse -Force "$env:USERPROFILE\.adt-mcp"
+   ```
 
 ### Project context for the agent
 
