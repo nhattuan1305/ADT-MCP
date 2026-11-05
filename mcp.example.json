@@ -1,6 +1,10 @@
 {
   "mcpServers": {
     "sap-adt": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp"
+    },
+    "sap-adt-stdio": {
       "type": "stdio",
       "command": "python",
       "args": ["-m", "adt_mcp"],

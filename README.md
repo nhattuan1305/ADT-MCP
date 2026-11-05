@@ -53,7 +53,13 @@ Until then `list_systems` and `check_connection` end with
 
 ## Connect Claude Code
 
-Add to `.mcp.json`:
+[mcp.example.json](mcp.example.json) has both ways to connect: `sap-adt`
+(http, needs `run.bat` running) and `sap-adt-stdio` (the client starts the
+server, see below). Copy only the one you use into the project's
+`.mcp.json`, under the name `sap-adt`; both at once start two servers with
+the same tools.
+
+Http, with `run.bat` running:
 
 ```json
 {
@@ -69,9 +75,9 @@ With `ADT_MCP_TRANSPORT=stdio` the client starts the server when a session
 opens and stops it when the session closes, so `run.bat` is not needed.
 Install the package once (`python -m pip install -e .`, or
 `install.bat --no-venv`) so `python -m adt_mcp` runs from any folder;
-`systems.json` is still read from this checkout. Then copy
-[mcp.example.json](mcp.example.json) to the other project's `.mcp.json`, or
-merge its `mcpServers` entry into it:
+`systems.json` is still read from this checkout. Then put the
+`sap-adt-stdio` entry of [mcp.example.json](mcp.example.json) into the other
+project's `.mcp.json`, renamed to `sap-adt`:
 
 ```json
 {
