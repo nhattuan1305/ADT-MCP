@@ -276,17 +276,23 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("list_systems")
     def list_systems() -> str:
-        """List configured SAP systems available for source retrieval."""
+        """List the configured SAP systems by name, for the `system` parameter of
+        every other tool.
+
+        Use first when the system name is unknown. Makes no SAP call; to test
+        logins use check_connection.
+        """
         return format_systems(registry.list()) + stale_note(started, _SRC)
 
     @tool("check_connection")
     def check_connection() -> str:
-        """Test connectivity of all configured SAP systems (like the web Test).
+        """Test the ADT connection of every configured SAP system and show which
+        ABAP user each one logs in as.
 
-        Probes each system's ADT discovery endpoint and reports whether it is
-        connected and which user the connection authenticates as. An expired
-        session with stored credentials is logged in again first, as every
-        other tool does, so ❌ means it really cannot connect.
+        Use when a tool fails with a session, auth or connection error, or for
+        "am I connected / which user am I". An expired session with stored
+        credentials is logged in again first, so ❌ means it really cannot
+        connect. Names only: list_systems.
         """
         rows = adt.check_connections(registry.list())
         for r in rows:
@@ -315,20 +321,33 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                    objects: list[dict | str] | None = None,
                    to_dir: str | None = None,
                    full: bool = False) -> str:
-        """Fetch ABAP source. object_type CLAS/PROG/INTF/INCL/FUGR/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU, CDS DRTY (type)/DSFD (scalar function)/DRAS (aspect)/DTEB (entity buffer), a JSON type (SAJC, APLO, NROB…; returns its JSON), DOMA / DTEL / TTYP (returns its XML: type, length, fixed values / labels / row type), or MSAG for message class texts; FUGR needs function_group.
+        """Read the current source of an ABAP object by type + name (or of several
+        objects into files). The default tool for reading code.
+
+        object_type: CLAS/PROG/INTF/INCL/FUGR (needs
+        function_group)/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU, CDS DRTY
+        (type)/DSFD (scalar function)/DRAS (aspect)/DTEB (entity buffer); JSON
+        types (SAJC, APLO, NROB…) return their JSON; DOMA/DTEL/TTYP return
+        their XML (type, length, fixed values / labels / row type); MSAG
+        returns the message class texts.
 
         start_line/end_line (1-based, inclusive) return only that range. A
         source over 20000 chars is not returned whole: you get its size and
-        outline instead (read a part, or pass full=true for everything).
-        section="public" (CLAS/INTF): only the public declarations (method
-        signatures, types, constants), comments removed.
-        to_file=<absolute path>: write the source to that file and return
-        only the file list + outline; then Grep/Read the file. A CLAS also
-        writes its non-empty includes next to it (.locals_def/.locals_imp/
-        .macros/.testclasses.abap, abapGit names; main e.g. ZCL_X.clas.abap).
-        Several objects at once: objects=[{"type":"DDLS","name":"ZI_A"},...]
-        with to_dir=<absolute folder> (max 50): one file per object in that
-        folder, the reply is the file list + outline per object.
+        outline (read a part, or full=true for everything). section="public"
+        (CLAS/INTF): only the public declarations (method signatures, types,
+        constants), comments removed.
+
+        to_file=<absolute path>: write the source to that file and return only
+        the file list + outline, then Grep/Read the file. A CLAS also writes
+        its non-empty includes next to it
+        (.locals_def/.locals_imp/.macros/.testclasses.abap, abapGit names; main
+        e.g. ZCL_X.clas.abap). objects=[{"type":"DDLS","name":"ZI_A"},...] with
+        to_dir=<absolute folder> (max 50): one file per object, the reply is
+        the file list + outline per object.
+
+        One method of a big class: get_object_structure +
+        get_class_method_source. RAP handlers and local classes:
+        get_class_include. Object plus its dependencies: get_context.
         """
         off = files_off("call without to_file/to_dir to get the source inline "
                         "(start_line/end_line for a part, full=true for all), "
@@ -378,15 +397,17 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                         function_group: str | None = None,
                         hashes: bool = False,
                         objects: list[dict | str] | None = None) -> str:
-        """A few lines about one object, no source: package, description,
-        active/inactive, last changed at+by (user id and name), created, the
+        """Show the metadata of an ABAP object, no source: package, description,
+        active/inactive, created, last changed at+by (user id and name), the
         transport(s) it is recorded in, and per-include changes for a CLAS.
-        Use it to find an object's package or transport, or to see whether
-        someone changed it in ADT. hashes=True also reads the source and
-        shows the hash per part, comparable with the to_file sidecar.
-        Several objects: objects=[{"type":"DDLS","name":"ZI_A"},...] (max 50)
-        gives one line each (package, active/inactive, last change, or
-        "not found"). Use it to check which names already exist."""
+
+        Use to find an object's package or transport, check whether it is
+        inactive, or whether someone changed it in ADT.
+        objects=[{"type":"DDLS","name":"ZI_A"},...] (max 50) gives one line per
+        object (or "not found"): use it to check which names already exist.
+        hashes=True also reads the source and shows the hash per part,
+        comparable with the to_file sidecar. Version history: get_revisions.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -422,14 +443,15 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("list_package")
     def list_package(system: str, package: str, recursive: bool = False,
                      max_results: int = 300) -> str:
-        """List objects and subpackages inside an ABAP package.
+        """List the objects and subpackages of one ABAP package (DEVC), one per
+        line: TYPE NAME [uri].
 
-        Returns one object per line: TYPE NAME [uri]. No descriptions: SAP's
-        package listing gives wrong ones; get_object_info(objects=[...])
-        has the real ones (50 per call).
-        Set recursive=true to descend into subpackages. At most max_results
-        lines (default 300) are returned; the reply says how many more exist.
-        An unknown package is an error; an empty one says it is empty.
+        Use to see what a package contains. recursive=true descends into
+        subpackages. At most max_results lines (default 300); the reply says
+        how many more exist. An unknown package is an error, an empty one says
+        so. No descriptions (SAP's package listing gives wrong ones):
+        get_object_info(objects=[...]) has them. Find by name across packages:
+        search_objects; read or search code: get_package_source / grep_package.
         """
         sys, err = _resolve(system)
         if err:
@@ -448,7 +470,17 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     def search_objects(system: str, query: str, max_results: int = 20,
                        object_type: str = "", user: str = "",
                        released: bool = False) -> str:
-        """Search ABAP objects by name/wildcard (e.g. 'ZCL_ORDER*'). Filters: object_type (CLAS, DDLS…), user (responsible, e.g. CB…), released=True keeps objects released under any contract (C0 extend-only and key-user-only included), e.g. query='I_*COUNTRY*'; confirm use in code with api_release_state (C1). No package filter: use list_package."""
+        """Find ABAP repository objects by name or wildcard across the whole
+        system (e.g. 'ZCL_ORDER*', 'I_*COUNTRY*'); returns TYPE NAME —
+        description [uri].
+
+        Use when you know (part of) a name but not the exact name or package.
+        Filters: object_type (CLAS, DDLS…), user (responsible user id),
+        released=True keeps only objects released under any contract (C0
+        extend-only and key-user included; confirm C1 use in code with
+        api_release_state). No package filter: browse a package with
+        list_package.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -467,7 +499,12 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("get_source_by_uri")
     def get_source_by_uri(system: str, uri: str) -> str:
-        """Fetch ABAP source for an object by its ADT URI (from list/search)."""
+        """Read ABAP source by its ADT URI (the [uri] shown by search_objects,
+        list_package or find_references).
+
+        Use when you have a URI rather than type + name; otherwise get_source.
+        Past versions: get_revision_source.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -478,11 +515,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                                 method: str | None = None,
                                 local_class: str | None = None,
                                 methods: list[str] | None = None) -> str:
-        """Fetch METHOD…ENDMETHOD blocks, also from local classes (RAP lhc_*/lsc_*).
+        """Read only selected METHOD…ENDMETHOD blocks of an ABAP class, including
+        methods of local classes (RAP handlers lhc_*/lsc_*) and interface
+        methods (if_x~run).
 
-        Pass method for one, or methods=["get_data","send"] for several in one
-        call. A method may be an interface method (if_x~run). If several
-        classes implement it, the candidates are returned: pass local_class.
+        Use to explain, debug or change one method without loading the whole
+        class, usually after get_object_structure. Pass method for one, or
+        methods=["get_data","send"] for several. If several classes implement
+        the name, the candidates are returned: pass local_class.
         """
         sys, err = _resolve(system)
         if err:
@@ -496,9 +536,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     def get_class_include(system: str, class_name: str, include: str,
                           start_line: int | None = None,
                           end_line: int | None = None) -> str:
-        """Fetch a class include: definitions | implementations | macros | testclasses.
+        """Read one include of an ABAP class: definitions | implementations |
+        macros | testclasses, whole or as a range (start_line/end_line,
+        1-based, inclusive).
 
-        start_line/end_line (1-based, inclusive) return only that range.
+        Use for code outside the main source: RAP behavior handlers
+        (lhc_*/lsc_* live in implementations), local class definitions, ABAP
+        Unit test classes. Main source: get_source; one method:
+        get_class_method_source.
         """
         sys, err = _resolve(system)
         if err:
@@ -509,11 +554,12 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("get_object_structure")
     def get_object_structure(system: str, class_name: str | None = None,
                              class_names: list[str] | None = None) -> str:
-        """Outline of a class: CLASS blocks and methods with line ranges, for main and local includes.
+        """Outline of an ABAP class without its code: CLASS blocks and methods
+        with their line ranges, for the main source and the local includes.
 
-        Call this before reading a large class, then fetch only what you need
-        with get_class_method_source or a line range. Pass class_names=[...]
-        (max 50) instead of class_name for several classes at once.
+        Use before reading a large class, then fetch only what you need with
+        get_class_method_source or a line range. class_names=[...] (max 50)
+        instead of class_name for several classes at once.
         """
         sys, err = _resolve(system)
         if err:
@@ -527,7 +573,12 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("get_package_source")
     def get_package_source(system: str, package: str,
                            max_objects: int = 50) -> str:
-        """Concatenated source of all source-bearing objects in a package."""
+        """Read the concatenated source of all source-bearing objects in one
+        package (up to max_objects, default 50).
+
+        Use to read a whole small package in one call. Text/regex search:
+        grep_package; object list only: list_package.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -536,11 +587,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("grep_package")
     def grep_package(system: str, package: str, pattern: str,
                      ignore_case: bool = False, max_objects: int = 100) -> str:
-        """Regex-search the source of objects in a package.
+        """Regex text search in the source of every object of one package; returns
+        NAME:line: text, or NAME[include]:line: text.
 
-        Classes are scanned together with their local includes (definitions,
-        implementations, macros, testclasses), where RAP handlers live.
-        Returns matches as NAME:line: text, or NAME[include]:line: text.
+        Classes are searched together with their local includes (definitions,
+        implementations, macros, testclasses), where RAP handlers live. Use to
+        find where a string, field, message or statement appears in a package.
+        Semantic where-used of one object or symbol (any package):
+        find_references.
         """
         sys, err = _resolve(system)
         if err:
@@ -551,7 +605,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     def get_revisions(system: str, object_type: str, name: str,
                       function_group: str | None = None,
                       include: str | None = None) -> str:
-        """Version history (PROG/CLAS/INTF/FUNC/INCL/DDLS/BDEF/SRVD). CLAS: pass include; FUNC: pass function_group."""
+        """Version history of an ABAP object: date, author, title and transport
+        per version, each with its version URI.
+
+        Types PROG/CLAS/INTF/FUNC/INCL/DDLS/BDEF/SRVD. CLAS: pass include;
+        FUNC: pass function_group. Pass the URI to get_revision_source (read
+        that version) or compare_source (diff). Current state only:
+        get_object_info.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -569,7 +630,11 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("get_revision_source")
     def get_revision_source(system: str, version_uri: str) -> str:
-        """Fetch source of a specific past version (uri from get_revisions)."""
+        """Read the full source of one past version (version_uri from
+        get_revisions).
+
+        Use to see old code as a whole; only what changed: compare_source.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -580,10 +645,13 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                        version_uri: str, against: str = "current",
                        function_group: str | None = None,
                        include: str | None = None) -> str:
-        """Unified diff between a past version and another version (default: current).
+        """Unified diff between a past version (version_uri from get_revisions)
+        and the current version, or another version given in against.
 
-        include (CLAS): compare that class include (definitions/implementations/
-        macros/testclasses); take version_uri from get_revisions(include=...).
+        Use for "what changed / what did this transport or colleague modify /
+        why does it behave differently now". include (CLAS): diff that class
+        include (definitions/implementations/macros/testclasses); take
+        version_uri from get_revisions(include=...).
         """
         sys, err = _resolve(system)
         if err:
@@ -594,10 +662,16 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("find_references")
     def find_references(system: str, object_uri: str, line: int = 0,
                         column: int = 0, snippets: bool = False) -> str:
-        """Where-used for object_uri (from list/search). Optional line+column for a symbol at that position.
+        """Where-used list: which objects use object_uri (the [uri] from
+        search_objects / list_package), or the symbol at line+column of its
+        source.
 
-        snippets=True returns the code line of each use instead of the object
-        list: NAME[include]:line: code (inside a method, line 1 = METHOD).
+        Use for "who calls / uses / implements X", the impact of a change, or
+        every class implementing an interface. snippets=True returns the code
+        line of each use instead of the object list: NAME[include]:line: code
+        (inside a method, line 1 = METHOD). Opposite direction (where X is
+        declared): find_definition; plain text search: grep_package; what a CDS
+        view reads from: cds_dependencies.
         """
         sys, err = _resolve(system)
         if err:
@@ -633,12 +707,15 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                         symbol: str = "", column: int = -1, include: str = "",
                         implementation: bool = False,
                         function_group: str | None = None) -> str:
-        """Go to definition: where the name at a source position is declared, the declaring statement and its signature (parameters, types).
+        """Go to definition: for the name at a position in ABAP source, return
+        where it is declared, the declaring statement and its signature
+        (parameters, types); follows into other objects.
 
-        Point at it with line + symbol="lv_total" (a name on that line) or
-        line + column (0-based). include: a CLAS include (implementations for
-        RAP handlers); line numbers are that part's. implementation=True gives
-        the METHOD block instead of the declaration.
+        Point at it with line + symbol="lv_total" (a name on that line) or line
+        + column (0-based). include: a CLAS include (implementations for RAP
+        handlers); line numbers are that part's. implementation=True gives the
+        METHOD block instead of the declaration. Opposite direction (who uses
+        it): find_references.
         """
         sys, err = _resolve(system)
         if err:
@@ -650,7 +727,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("cds_dependencies")
     def cds_dependencies(system: str, ddls_name: str,
                          tree: bool = False) -> str:
-        """Upstream deps of a CDS view (FROM/JOIN/ASSOCIATION/COMPOSITION), parsed from source. tree=True: SAP's full SQL dependency tree down to the tables, every level (FROM/JOIN only, no associations). Downstream: use find_references."""
+        """Upstream sources of a CDS view: what it reads via FROM / JOIN /
+        ASSOCIATION / COMPOSITION, parsed from its DDL.
+
+        tree=True: SAP's full SQL dependency tree down to the database tables,
+        every level (FROM/JOIN only, no associations). Use for "where does this
+        view get its data / which tables are behind it". Downstream (who uses
+        the view): find_references.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -666,7 +750,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("annotation_chain")
     def annotation_chain(system: str, entity: str, element: str = "",
                          variant: str = "") -> str:
-        """Annotations in effect on a CDS entity, or on one element (field) of it, each with its source object: the CDS, a metadata extension (DDLX), a data element... Overridden values listed apart. Use when an annotation change has no effect on the Fiori UI. element = field name as in the CDS; variant = DDLX variant."""
+        """Annotations in effect on a CDS entity, or on one element (field) of it,
+        each with the object it comes from (the DDLS, a metadata extension
+        DDLX, a data element…); overridden values listed apart.
+
+        Use when an annotation change (UI.lineItem, label, hidden…) has no
+        effect in the Fiori app, or to find where a field's label comes from.
+        element = field name as in the CDS; variant = DDLX variant.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -677,7 +768,13 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                      function_group: str | None = None,
                      version: str = "active",
                      source: str | None = None) -> str:
-        """ABAP syntax/check-run on an object; reports errors+warnings. Checks `source` if given, else current active source. FUGR needs function_group."""
+        """Run the ABAP syntax check on an object; returns its errors and
+        warnings. Writes nothing.
+
+        Checks `source` if given (e.g. new code before update_source), else the
+        saved source of `version` (default active). FUGR needs function_group.
+        Quality / Clean Core rules: run_atc; tests: run_unit_tests.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -689,11 +786,12 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                              test_class: str | None = None,
                              method: str | None = None,
                              timeout: int = 300) -> str:
-        """Run ABAP Unit for an object; reports pass/fail per method + assertion alerts. Types CLAS/PROG/FUGR (FUGR = whole group).
+        """Run the ABAP Unit tests of a CLAS, PROG or FUGR (FUGR = whole group);
+        returns pass/fail per test method and the assertion alerts.
 
-        CLAS only: test_class="ltc_job_logic" and/or method="t26_*" run part
-        of the tests (names, * ? patterns, or comma lists). timeout in
-        seconds (default 300, max 3600).
+        CLAS only: test_class="ltc_job_logic" and/or method="t26_*" run part of
+        the tests (names, * ? patterns, or comma lists). timeout in seconds
+        (default 300, max 3600).
         """
         def work():
             sys, err = _resolve(system)
@@ -712,12 +810,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                       package: str = "", variant: str = "",
                       max_findings: int = 100, timeout: int = 300,
                       function_group: str | None = None) -> str:
-        """Run ATC (ABAP Test Cockpit) checks; findings by priority with object, line, check and message.
+        """Run ATC (ABAP Test Cockpit) static checks; returns findings by priority
+        with object, line, check and message.
 
-        One object (object_type+name), objects=[…] (max 50) or package=.
+        Scope: one object (object_type+name), objects=[…] (max 50) or package=.
         variant "" = the system's check variant (ABAP Cloud:
-        ABAP_CLOUD_DEVELOPMENT_DEFAULT). A big package can run past timeout
-        (seconds): check fewer objects.
+        ABAP_CLOUD_DEVELOPMENT_DEFAULT). Use for code quality, performance and
+        ABAP Cloud / Clean Core findings. A big package can run past timeout
+        (seconds): check fewer objects. Compile errors only: syntax_check.
         """
         def work():
             sys, err = _resolve(system)
@@ -740,13 +840,16 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("data_preview")
     def data_preview(system: str, query: str, max_rows: int = 5,
                      privileged: bool = True) -> str:
-        """Preview data of a CDS entity or Open SQL SELECT. query = entity name (→ SELECT * FROM it) or a full SELECT. Returns a column/row table.
+        """Read rows from a CDS entity or table: query = entity name (→ SELECT *
+        FROM it) or one Open SQL SELECT; returns a column/row table. Read-only.
 
-        Returns 5 rows by default; pass max_rows for more (the reply shows the
-        total). privileged=True (default) adds WITH PRIVILEGED ACCESS after the
-        FROM source for you, so access control does not filter rows; do not
-        write the flag yourself. Pass privileged=False to test authorizations.
-        A long query is wrapped into lines under 250 chars for you.
+        Use to see real data, check whether a record exists, count rows or
+        verify what a CDS view returns. 5 rows by default; pass max_rows for
+        more (the reply shows the total). privileged=True (default) adds WITH
+        PRIVILEGED ACCESS after the FROM source for you, so access control does
+        not filter rows; do not write it yourself. privileged=False to test
+        authorizations. A long query is wrapped into lines under 250 chars for
+        you. More than a few queries, or evidence files: data_preview_batch.
         """
         sys, err = _resolve(system)
         if err:
@@ -761,18 +864,22 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                                  overwrite: bool = False,
                                  stop_on_error: bool = False,
                                  privileged: bool = True) -> str:
-        """Run many data previews in one call (read-only); results go to evidence files, the reply is a short summary.
+        """Run up to 200 read-only data previews in one call; results go to
+        evidence files, the reply is a short summary.
 
-        Pass queries inline or file = absolute path of {"queries": [...]}.
-        Each query: id, sql (SELECT or entity name, one table/CDS),
-        max_rows (default 5), out (file path inside out_dir; written as
-        sap-evidence .txt), return_rows (rows shown in the reply, default 0).
-        out_dir = absolute folder, needed when a query has out. overwrite=False
-        refuses an existing out file. output: table | json | both. Max 200
-        queries; they run in parallel unless stop_on_error.
-        privileged=True (default) adds WITH PRIVILEGED ACCESS after the FROM
-        source of each query (do not write it yourself); a query may set its
-        own "privileged". Use false to test authorizations.
+        Use to check many conditions or test cases at once, or to save data
+        evidence for a QA/test report. One or two quick looks: data_preview.
+
+        Pass queries inline or file = absolute path of {"queries": [...]}. Each
+        query: id, sql (SELECT or entity name, one table/CDS), max_rows
+        (default 5), out (file path inside out_dir; written as sap-evidence
+        .txt), return_rows (rows shown in the reply, default 0). out_dir =
+        absolute folder, needed when a query has out. overwrite=False refuses
+        an existing out file. output: table | json | both. Queries run in
+        parallel unless stop_on_error. privileged=True (default) adds WITH
+        PRIVILEGED ACCESS after the FROM source of each query (do not write it
+        yourself); a query may set its own "privileged". Use false to test
+        authorizations.
         """
         off = files_off(
             "pass queries inline without out, and return_rows to get the rows "
@@ -796,7 +903,13 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     def trace_start(system: str, process_type: str = "http",
                     max_executions: int = 3, expires_minutes: int = 60,
                     title: str = "ai-trace") -> str:
-        """Arm an ABAP profiler trace for your next runs, then run the slow workload. process_type: http (Fiori/OData/data_preview) | dialog | batch. Then call trace_list + trace_analyze."""
+        """Arm an ABAP profiler (runtime) trace for your next executions; then run
+        the slow workload, then trace_list → trace_analyze.
+
+        Use for "why is this slow" on a Fiori app / OData call, a report or a
+        job. process_type: http (Fiori/OData/data_preview) | dialog | batch.
+        SQL statements only, analysed in a Fiori app: sql_trace.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -813,7 +926,9 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("trace_list")
     def trace_list(system: str, max_runs: int = 20) -> str:
-        """List your recorded ABAP profiler runs (newest first) with total/ABAP/DB time — pick a uri for trace_analyze."""
+        """List your recorded ABAP profiler traces (newest first) with total, ABAP
+        and DB time, each with the uri for trace_analyze.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -821,7 +936,10 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("trace_analyze")
     def trace_analyze(system: str, trace_uri: str, top: int = 15) -> str:
-        """Digest one trace (uri from trace_list): top time consumers + DB accesses (table/stmt/count/buffered/db_ms) — shows why it's slow."""
+        """Analyse one ABAP profiler trace (trace_uri from trace_list): top time
+        consumers and DB accesses (table, statement, count, buffered, db_ms),
+        to show why a run is slow.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -870,7 +988,13 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("sql_trace")
     def sql_trace(system: str, action: str = "status", user: str = "") -> str:
-        """ST05 SQL trace: action=on (for one user, default yours) | off | status. ADT only switches it; analyse the records in the Fiori app the reply links. Turn it off when done."""
+        """Switch the ST05 SQL trace: action=on (for one user, default yours) |
+        off | status.
+
+        ADT only switches it; the records are analysed in the Fiori app the
+        reply links. Turn it off when done. Time breakdown readable here:
+        trace_start / trace_analyze.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -878,7 +1002,13 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("get_job_catalog")
     def get_job_catalog(system: str, name: str) -> str:
-        """Application job catalog of a job class, catalog (SAJC) or template (SAJT): the class, every parameter with its title and template default — what to fill in before run_http POSTs the job class."""
+        """Read the application job catalog of a job class, catalog (SAJC) or
+        template (SAJT): the class and every parameter with its title and
+        template default.
+
+        Use before running a job class with run_http, to know which parameters
+        to fill in.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -887,7 +1017,13 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("list_dumps")
     def list_dumps(system: str, from_date: str = "", to_date: str = "",
                    max_dumps: int = 50) -> str:
-        """List recent ABAP runtime dumps (ST22), newest first, with each dump's id for get_dump. Optional from_date/to_date filter as 'yyyyMMddHHmmss' (e.g. '20260601000000')."""
+        """List recent ABAP runtime errors / short dumps (ST22), newest first,
+        each with the id for get_dump.
+
+        Use when something crashed (HTTP 500 in Fiori/OData, aborted job,
+        run_class error). Optional from_date/to_date filter as 'yyyyMMddHHmmss'
+        (e.g. '20260601000000').
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -896,7 +1032,11 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("get_dump")
     def get_dump(system: str, dump_uri: str) -> str:
-        """Fetch one runtime dump (dump_uri = id or uri from list_dumps) as readable text — error analysis, source extract and call stack — for analyzing why ABAP/RAP/OData failed."""
+        """Read one short dump (dump_uri = id or uri from list_dumps) as text:
+        error analysis, source extract and call stack.
+
+        Use to find why ABAP / RAP / OData code failed and on which line.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -904,7 +1044,10 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("list_feeds")
     def list_feeds(system: str) -> str:
-        """List ABAP monitoring feeds the system offers (SAP Gateway Error Log, ABAP System Messages, ABAP Runtime Errors, ATC Findings, ...), each with a friendly alias for read_feed."""
+        """List the monitoring feeds the system offers (SAP Gateway Error Log,
+        ABAP System Messages, ABAP Runtime Errors, ATC Findings…), each with an
+        alias for read_feed.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -914,7 +1057,16 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     def read_feed(system: str, feed: str, from_date: str = "", to_date: str = "",
                   user: str = "", object: str = "", max: int = 50,
                   entry: int = 0) -> str:
-        """Read one ABAP feed newest-first; entry=N returns the N-th listed entry in full. feed = alias (gateway_log/system_messages/dumps/event_log/uri_errors/atc/contract_violations) or a title substring. Optional filters: from_date/to_date ('yyyy-mm-dd'), user, object substring. For full ST22 dump bodies use list_dumps/get_dump."""
+        """Read one monitoring feed, newest first: SAP Gateway error log (OData
+        errors), system messages, dumps, event log, URI errors, ATC findings,
+        contract violations.
+
+        feed = alias
+        (gateway_log/system_messages/dumps/event_log/uri_errors/atc/contract_violations)
+        or a title substring. Filters: from_date/to_date ('yyyy-mm-dd'), user,
+        object substring. entry=N returns the N-th listed entry in full. Full
+        ST22 dump text: list_dumps / get_dump.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -923,7 +1075,13 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("list_transports")
     def list_transports(system: str) -> str:
-        """List the session user's open (modifiable) transport requests — number, type/status, owner, description. Use the number as `transport` for create_object/update_source."""
+        """List your open (modifiable) transport requests: number, type/status,
+        owner, description.
+
+        Use to pick the `transport` for create_object, update_source and other
+        writes. The request one object is in: get_object_info. None suitable:
+        create_transport.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -931,7 +1089,13 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("create_transport")
     def create_transport(system: str, description: str) -> str:
-        """Create a workbench transport request (write — requires allow_write); returns the new request number to pass as `transport` to write tools."""
+        """Create a new workbench transport request with the given description;
+        returns its number for the `transport` parameter of write tools. Write:
+        needs allow_write.
+
+        Use when list_transports shows no suitable open request, or the user
+        asks for a new one.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -939,7 +1103,12 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("find_user")
     def find_user(system: str, query: str = "", max_results: int = 20) -> str:
-        """Find SAP users by id or name, ignoring case and accents ('muller' finds 'Müller'). Gives the CB… id for debug_user, or who an id in get_object_info / list_transports is."""
+        """Find SAP users by user id or by name, ignoring case and accents
+        ('muller' finds 'Müller'); returns user id + full name.
+
+        Use to get someone's CB… id (e.g. for debug_user), or to say who a user
+        id from get_object_info, list_transports or a dump is.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -948,7 +1117,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("publish_service_binding")
     async def publish_service_binding(system: str, name: str,
                                       unpublish: bool = False) -> str:
-        """Publish an OData V2/V4 service binding (SRVB) — Eclipse's Publish button; unpublish=True for Unpublish (write; needs allow_write + write_packages). Takes ~2 min; the service answers ~1 min after publish. Already in that state = no-op."""
+        """Publish an OData V2/V4 service binding (SRVB), like Eclipse's Publish
+        button; unpublish=True to unpublish. Write: needs allow_write +
+        write_packages.
+
+        Use after creating or changing a SRVB so its OData service can be
+        called. Takes ~2 min; the service answers ~1 min after publish. Already
+        in that state = no-op.
+        """
         def work():
             sys, err = _resolve(system)
             if err:
@@ -960,7 +1136,10 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("pretty_print")
     def pretty_print(system: str, source: str) -> str:
-        """Format ABAP source via ADT pretty printer (applies the system's keyword-case/indent settings). Returns formatted code."""
+        """Format ABAP source text with the system's pretty printer (its keyword
+        case and indentation settings); returns the formatted code. Writes
+        nothing to SAP.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -971,11 +1150,16 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                           name: str | None = None,
                           function_group: str | None = None,
                           objects: list[dict | str] | None = None) -> str:
-        """Check if an object is released for ABAP Cloud (Clean Core C0–C4 contracts). Types CLAS/INTF/DDLS/TABL/... ; FUGR needs function_group.
+        """Check whether ABAP objects are released for ABAP Cloud (Clean Core
+        contracts C0 extend, C1 use, C2…) and, for an unreleased object, the
+        successor SAP designates (e.g. table MARA → I_PRODUCT).
 
-        Several objects: objects=[{"type":"DDLS","name":"I_CUSTOMER"},...]
-        (max 50) gives one line each, e.g. "I_CUSTOMER DDLS RELEASED C1";
-        only an unreleased object adds its successors.
+        Use before using a standard SAP object in ABAP Cloud code, or for "can
+        I use X in the cloud / what replaces X". Types CLAS/INTF/DDLS/TABL/…;
+        FUGR needs function_group.
+        objects=[{"type":"DDLS","name":"I_CUSTOMER"},...] (max 50) gives one
+        line each, e.g. "I_CUSTOMER DDLS RELEASED C1"; only an unreleased
+        object adds its successors.
         """
         sys, err = _resolve(system)
         if err:
@@ -992,7 +1176,16 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("get_context")
     def get_context(system: str, object_type: str, name: str,
                     depth: int = 1) -> str:
-        """Object full source + compressed deps. DDLS: CDS deps recursed to depth. BDEF: behavior-for CDS + impl class. CLAS: superclass + interfaces. Custom expanded, standard listed."""
+        """Read an object's full source plus the compressed sources of what it
+        depends on, in one call.
+
+        DDLS: CDS dependencies recursed to depth. BDEF: its behavior-for CDS +
+        implementation class. CLAS: superclass + interfaces. Custom objects are
+        expanded, SAP standard ones only listed. Use to understand a RAP
+        business object, a CDS stack or a class before analysing or changing
+        it. One object only: get_source; only what a CDS view reads from:
+        cds_dependencies.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -1003,7 +1196,20 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                       transport: str | None = None,
                       function_group: str | None = None,
                       activate: bool = True) -> str:
-        """Edit + activate an object (write; needs allow_write). Types CLAS/PROG/INTF/INCL/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU/FUGR/DRTY/DSFD/DRAS/DTEB, or a JSON type (SAJC, APLO, NROB…; source = the full JSON), or DOMA / DTEL / TTYP (source = the full XML as get_source returns it), or MSAG (source = message class XML; listed messages are added or replaced, others stay; get_source shows MSAG as a text list). activate=False to defer. transport omitted = the request the object is already recorded in."""
+        """Overwrite the full source of an existing ABAP object and activate it
+        (activate=False saves it inactive). Write: needs allow_write.
+
+        Types
+        CLAS/PROG/INTF/INCL/DDLS/DDLX/BDEF/SRVD/TABL/VIEW/STRU/FUGR/DRTY/DSFD/DRAS/DTEB;
+        JSON types (SAJC, APLO, NROB…: source = the full JSON); DOMA/DTEL/TTYP
+        (source = the full XML as get_source returns it); MSAG (source =
+        message class XML: listed messages are added or replaced, others stay;
+        get_source shows MSAG as a text list). transport omitted = the request
+        the object is already recorded in.
+
+        Class includes (RAP handlers, local classes, test classes):
+        update_class_include. New object: create_object.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -1016,7 +1222,15 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     def update_class_include(system: str, class_name: str, include: str,
                              source: str, transport: str | None = None,
                              activate: bool = True) -> str:
-        """Edit a class include: main/definitions/implementations/macros/testclasses (RAP logic in implementations). activate=False to batch."""
+        """Overwrite one include of an existing ABAP class: main | definitions |
+        implementations | macros | testclasses, then activate. Write: needs
+        allow_write.
+
+        Use for RAP behavior handler code (lhc_*/lsc_* in implementations),
+        local classes and ABAP Unit test classes. activate=False saves it
+        inactive, to activate several objects together later with
+        activate(objects=[...]).
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -1030,11 +1244,15 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                        name: str | None = None,
                        function_group: str | None = None,
                        objects: list[dict | str] | None = None) -> str:
-        """Activate an object (write — requires allow_write).
+        """Activate inactive ABAP objects and report SAP's errors and warnings.
+        Write: needs allow_write.
 
-        Several objects in ONE activation (so SAP resolves their
-        dependencies): objects=[{"type":"DDLS","name":"ZI_A"},...] (max 50).
-        The last line is RESULT_JSON {ok, status, ...}.
+        One object (object_type+name), or
+        objects=[{"type":"DDLS","name":"ZI_A"},...] (max 50) in ONE activation
+        so SAP resolves their mutual dependencies (e.g. CDS + BDEF + behavior
+        pool). Use after writes with activate=False or when get_object_info
+        shows an object inactive. The last line is RESULT_JSON {ok, status,
+        ...}. Objects managed by a case folder: push_local mode=activate.
         """
         def work():
             sys, err = _resolve(system)
@@ -1072,7 +1290,43 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                       behavior_definition: str | None = None,
                       binding_category: str = "UI",
                       creation_properties: dict | None = None) -> str:
-        """Create RAP object (write; needs allow_write). Types CLAS/PROG/INTF/DDLS/DDLX/DCLS/DTEL/DOMA/TTYP (table type)/MSAG (message class)/DEVC (sub-package of `package`, which lends it software component and language version)/BDEF/SRVD/SRVB/TABL/STRU, CDS DRTY (simple/enum type)/DSFD (scalar function)/DRAS (aspect)/DTEB (entity buffer, same name as its view). package must exist; transport for transportable pkgs (without it the package is checked first: a change-recording package gets an error listing its open requests, nothing created); source (if given) is written+activated; SRVB needs service_definition, then publish_service_binding; binding_version V2|V4, binding_category UI|WEB_API (e.g. U4W = V4 + WEB_API). CLAS with behavior_definition=<BDEF> creates the behavior pool like Eclipse's quick fix: SAP generates the local handler classes with every method the BDEF needs (read them with get_class_include implementations); leave source empty, then activate. Server-driven (JSON) types — SAJC/SAJT job catalog/template, APLO app log, NROB number range, EVTB event binding, CHDO change document, SMBC BC maintenance object, SMTG email template, UIAD/UIPG/UIST launchpad… — take creation_properties = the New-wizard fields (SAJC: {"className": "ZCL_X"}); source, if given, is the full JSON (read one with get_source). DOMA / DTEL / TTYP / MSAG: source is the object's XML (domain: data type, length, fixed values; data element: domain or built-in type, field labels; table type: row type, access, key; message class: its messages); read one with get_source and keep its element order. Objects that need each other (custom entity + its query class, table function + its AMDP class): create both WITHOUT source, update_source(activate=False) each, then activate(objects=[both]) — with source each create fails on the missing other one."""
+        """Create a new ABAP repository object in an existing package, optionally
+        writing and activating its source. Write: needs allow_write.
+
+        Types: CLAS/PROG/INTF/DDLS/DDLX/DCLS/BDEF/SRVD/SRVB/TABL/STRU,
+        DTEL/DOMA/TTYP (table type)/MSAG (message class)/DEVC (sub-package of
+        `package`, which lends it software component and language version), CDS
+        DRTY (simple/enum type)/DSFD (scalar function)/DRAS (aspect)/DTEB
+        (entity buffer, same name as its view), and server-driven JSON types
+        (SAJC/SAJT job catalog/template, APLO app log, NROB number range, EVTB
+        event binding, CHDO change document, SMBC BC maintenance object, SMTG
+        email template, UIAD/UIPG/UIST launchpad…).
+
+        - transport: for transportable packages; without it the package is
+          checked first and a change-recording package gets an error listing
+          its open requests, nothing created.
+        - source: written and activated if given. DOMA/DTEL/TTYP/MSAG take the
+          object's XML (domain: data type, length, fixed values; data element:
+          domain or built-in type, field labels; table type: row type, access,
+          key; message class: its messages); read one with get_source and keep
+          its element order. JSON types take the full JSON, plus
+          creation_properties = the New-wizard fields (SAJC: {"className":
+          "ZCL_X"}).
+        - SRVB: needs service_definition; binding_version V2|V4,
+          binding_category UI|WEB_API (e.g. U4W = V4 + WEB_API); then
+          publish_service_binding.
+        - CLAS with behavior_definition=<BDEF>: creates the behavior pool like
+          Eclipse's quick fix, with every local handler method the BDEF needs
+          (read them with get_class_include implementations). Leave source
+          empty, then activate.
+        - Objects that need each other (custom entity + its query class, table
+          function + its AMDP class): create both WITHOUT source,
+          update_source(activate=False) each, then activate(objects=[both]);
+          with source each create fails on the missing other one.
+
+        Object already exists: update_source. A whole local case folder:
+        push_local.
+        """
         sys, err = _resolve(system)
         if err:
             return err
@@ -1090,38 +1344,42 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                          objects: list[str] | None = None,
                          transport: str | None = None,
                          max_errors: int = 10, output: str = "both") -> str:
-        """Push a local case folder to SAP (dir = absolute path holding manifest.json).
+        """Sync a local case folder (dir = absolute path holding manifest.json)
+        with SAP: compare, write, check, activate and test its objects. Never
+        prints source; the last line is RESULT_JSON.
 
-        mode: sync = create missing objects, write changed files INACTIVE, check.
-        Refuses (per object, nothing written) an existing object with
-        action=create that this case did not create, a part changed on SAP
-        since its baseline (sap_changed), and an existing object without a
-        baseline (run status first). RESULT_JSON has written_roles;
-        check = check local files of objects already on SAP, write nothing;
-        activate = activate the scope in one call, refused unless the last sync
-        checked clean and nothing changed since, and refused when a class has
-        inactive changes in parts not in the manifest (purpose "ut": in any
-        part but testclasses, except friend declarations). Objects that need
-        each other (custom entity + query class, table function + AMDP class):
-        "activate_together": true on each, same phase; their check errors
-        are deferred to the joint activation;
-        deploy = sync, then activate, then run_unit_tests for each CLAS that
-        has a testclasses file, all in one reply (phase or objects). Stops at
-        the first failing step: a check error means nothing is activated, an
-        activation error means no tests run. Same refusals as sync/activate;
-        a failing test leaves the code active. Prefer it to three calls;
-        status = per file: same / local_changed / sap_changed / both_changed /
-        differs / missing, plus extra_on_sap for a class include that has
-        code on SAP but is not in the manifest; also active state, package,
-        last change. Writes nothing to SAP; records the SAP baseline of files
-        that have none (never moves one). phase and objects may both be left
-        out (= all objects);
-        accept_sap = take SAP's current source as the new baseline of the
-        named objects (objects only, never a phase) so the next sync may
-        overwrite; use only after the user agreed.
-        output: both (default) | table | json (only the RESULT_JSON line).
-        Pass exactly one of phase or objects ["TYPE:NAME"] for the other
-        modes. Never prints source; last line is RESULT_JSON.
+        - mode=status: per file same / local_changed / sap_changed /
+          both_changed / differs / missing, plus extra_on_sap for a class
+          include that has code on SAP but is not in the manifest; also active
+          state, package, last change. Writes nothing to SAP; records the SAP
+          baseline of files that have none (never moves one).
+        - mode=sync: create missing objects, write changed files INACTIVE,
+          check. Refuses (per object, nothing written) an existing object with
+          action=create that this case did not create, a part changed on SAP
+          since its baseline (sap_changed), and an existing object without a
+          baseline (run status first). RESULT_JSON has written_roles.
+        - mode=check: check the local files of objects already on SAP, write
+          nothing.
+        - mode=activate: activate the scope in one call. Refused unless the
+          last sync checked clean and nothing changed since, and when a class
+          has inactive changes in parts not in the manifest (purpose "ut": in
+          any part but testclasses, except friend declarations). Objects that
+          need each other (custom entity + query class, table function + AMDP
+          class): "activate_together": true on each, same phase; their check
+          errors are deferred to the joint activation.
+        - mode=deploy: sync, then activate, then run_unit_tests for each CLAS
+          that has a testclasses file, all in one reply. Stops at the first
+          failing step: a check error means nothing is activated, an activation
+          error means no tests run; a failing test leaves the code active. Same
+          refusals as sync/activate. Prefer it to three calls.
+        - mode=accept_sap: take SAP's current source as the new baseline of the
+          named objects (objects only, never a phase) so the next sync may
+          overwrite; use only after the user agreed.
+
+        Scope: exactly one of phase or objects ["TYPE:NAME"]; status may leave
+        both out (= all objects). output: both (default) | table | json (only
+        the RESULT_JSON line). Single objects without a case folder:
+        create_object / update_source / activate.
         """
         off = files_off("create_object / update_source / update_class_include "
                         "(activate=false) per object, syntax_check(source=…), "
@@ -1145,10 +1403,16 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                       target_system: str | None = None, suffix: str = "_VN",
                       dry_run: bool = True,
                       transport: str | None = None) -> str:
-        """Clone mọi object của source_package sang target_package (PHẢI tồn tại sẵn; tạo bằng create_object DEVC),
-        thêm suffix (mặc định _VN) vào mọi tên và sửa tham chiếu chéo trong source.
-        dry_run=True (mặc định) chỉ in kế hoạch. target_system bỏ trống = cùng system.
-        DOMA/DTEL/TTYP được copy cả nội dung. Bỏ qua type JSON (SAJC, APLO…). Cần allow_write trên system đích."""
+        """Copy every object of source_package into target_package (must already
+        exist: create it with create_object DEVC), adding suffix (default _VN)
+        to every name and rewriting cross-references in the sources. Write:
+        needs allow_write on the target system.
+
+        Use to duplicate a demo or template package, or port a set of objects
+        to another system under new names. dry_run=True (default) only prints
+        the plan. target_system empty = same system. DOMA/DTEL/TTYP are copied
+        with their content; JSON types (SAJC, APLO…) are skipped.
+        """
         src, err = _resolve(system)
         if err:
             return err
@@ -1162,7 +1426,17 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     async def delete_object(system: str, object_type: str, name: str,
                             transport: str | None = None,
                             function_group: str | None = None) -> str:
-        """Delete an object after SAP's own deletion check agrees. Cannot be undone (write; needs allow_write + allow_delete + write_packages). Types CLAS/INTF/PROG/INCL/FUGR (function module, needs function_group)/DDLS/DDLX/DCLS/BDEF/SRVD/SRVB/TABL/STRU/VIEW/DTEL/DOMA/TTYP/MSAG/DEVC (empty package)/DRTY/DSFD/DRAS/DTEB, and JSON types (SAJC, APLO, NROB…). SAP refuses objects still in use (delete the users first, e.g. DDLX before its DDLS); its reasons are returned and nothing is deleted. transport omitted = the request the object is recorded in."""
+        """Delete an ABAP object after SAP's own deletion check agrees; cannot be
+        undone. Write: needs allow_write + allow_delete + write_packages.
+
+        Use only when the user explicitly asks to delete. Types
+        CLAS/INTF/PROG/INCL/FUGR (function module, needs
+        function_group)/DDLS/DDLX/DCLS/BDEF/SRVD/SRVB/TABL/STRU/VIEW/DTEL/DOMA/TTYP/MSAG/DEVC
+        (empty package)/DRTY/DSFD/DRAS/DTEB, and JSON types (SAJC, APLO,
+        NROB…). SAP refuses objects still in use (delete the users first, e.g.
+        DDLX before its DDLS); its reasons are returned and nothing is deleted.
+        transport omitted = the request the object is recorded in.
+        """
         def work():
             sys, err = _resolve(system)
             if err:
@@ -1180,7 +1454,18 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                         function_group: str | None = None,
                         transport: str | None = None,
                         activate: bool = True) -> str:
-        """SAP quick fixes (Eclipse Ctrl+1) at a line of an object's SAVED source. Without apply: numbered list. apply=N: SAP computes the edit; it is written to the object it targets (often another one) and activated (write; needs allow_write). Main use: after adding a determination/validation/action to a BDEF with update_source, quick_fix on that BDEF line → 'Add method … in local class lhc_…' writes the handler method into the behavior pool. column (0-based) optional: by default every word on the line is tried. CLAS: include=definitions|implementations|testclasses."""
+        """List or apply SAP quick fixes (Eclipse Ctrl+1) at a line of an object's
+        SAVED source.
+
+        Without apply: a numbered list. apply=N: SAP computes the edit; it is
+        written to the object it targets (often another one) and activated.
+        Write: needs allow_write. Main use: after adding a
+        determination/validation/action to a BDEF with update_source, quick_fix
+        on that BDEF line → 'Add method … in local class lhc_…' writes the
+        handler method into the behavior pool. column (0-based) optional: by
+        default every word on the line is tried. CLAS:
+        include=definitions|implementations|testclasses.
+        """
         def work():
             sys, err = _resolve(system)
             if err:
@@ -1238,20 +1523,23 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                                    occurrence: int = 1, condition: str = "",
                                    function_group: str | None = None,
                                    include: str = "") -> str:
-        """Set an external breakpoint. The line must be an EXECUTABLE statement.
+        """Set an external ABAP breakpoint at a source line, optionally with a
+        condition. Needs allow_debug.
 
-        Point at it either way: line=55 if you already know it, or
-        statement="SELECT" to have the server find the line (comments skipped)
-        and report which one it chose; occurrence=2 takes the second match.
-        condition is an ABAP expression, e.g. "lv_i > 3".
-        Breakpoints add up: earlier ones stay armed, and
-        debug_step("stepContinue") runs on to the next one.
+        Use when the line to stop at is known; unknown line (stop on a
+        statement, exception or message anywhere): debug_break_on. The line
+        must be an EXECUTABLE statement: line=55, or statement="SELECT" to let
+        the server find the line (comments skipped) and report which one it
+        chose; occurrence=2 takes the second match. condition is an ABAP
+        expression, e.g. "lv_i > 3". Breakpoints add up: earlier ones stay
+        armed, and debug_step("stepContinue") runs on to the next one.
 
-        include: for a CLAS, put the breakpoint in a class include instead of
-        the main source — definitions | implementations | macros | testclasses.
-        RAP handler code (actions, validations, determinations in lhc_… classes)
+        include (CLAS): put the breakpoint in a class include instead of the
+        main source: definitions | implementations | macros | testclasses. RAP
+        handler code (actions, validations, determinations in lhc_… classes)
         lives in "implementations"; a behavior pool's main source is an empty
-        shell, so a breakpoint there never fires.
+        shell, so a breakpoint there never fires. Next: debug_listen, then run
+        the code.
         """
         def work():
             sys, err = _debug_system(system)
@@ -1292,15 +1580,18 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                              exception: str = "", message_id: str = "",
                              message_number: str = "",
                              message_type: str = "E") -> str:
-        """Break wherever a statement runs, an exception is raised or a message is sent — no line needed.
+        """Break wherever an ABAP statement runs, an exception is raised or a
+        message is sent, without knowing the line. Needs allow_debug.
 
-        Exactly one of: statement="COMMIT ENTITIES" (an ABAP statement as
-        Eclipse lists them: MESSAGE, RAISE EXCEPTION, MODIFY ENTITIES, CALL
-        FUNCTION …), exception="CX_SY_ZERODIVIDE", or message_id="ZMSG"
-        (message_number "" = any number; message_type E/W/I/S/A/X).
-        It catches EVERY request of the debug user, SAP standard code and
-        your Eclipse included — listen briefly, debug_clear_breakpoints after.
-        Then debug_listen → run → debug_poll → debug_attach as usual.
+        Use for "where does this error message / exception come from" or "where
+        does COMMIT ENTITIES / CALL FUNCTION run". Exactly one of:
+        statement="COMMIT ENTITIES" (an ABAP statement as Eclipse lists them:
+        MESSAGE, RAISE EXCEPTION, MODIFY ENTITIES, CALL FUNCTION …),
+        exception="CX_SY_ZERODIVIDE", or message_id="ZMSG" (message_number "" =
+        any number; message_type E/W/I/S/A/X). It catches EVERY request of the
+        debug user, SAP standard code and your Eclipse included: listen
+        briefly, debug_clear_breakpoints after. Then debug_listen → run →
+        debug_poll → debug_attach as usual. Known line: debug_set_breakpoint.
         """
         def work():
             sys, err = _debug_system(system)
@@ -1333,7 +1624,10 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("debug_delete_breakpoint")
     async def debug_delete_breakpoint(system: str, breakpoint_id: str) -> str:
-        """Delete a breakpoint by the id debug_set_breakpoint returned."""
+        """Delete one breakpoint by the id debug_set_breakpoint or debug_break_on
+        returned; the others stay armed. Needs allow_debug. Remove all of them:
+        debug_clear_breakpoints.
+        """
         def work():
             sys, err = _debug_system(system)
             if err:
@@ -1349,10 +1643,12 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("debug_clear_breakpoints")
     async def debug_clear_breakpoints(system: str) -> str:
-        """Remove every breakpoint this server set on the system.
+        """Remove every breakpoint this server set on the system; breakpoints set
+        in Eclipse are not affected. Needs allow_debug.
 
-        Use it if a run ended badly and you are unsure what is still armed.
-        Breakpoints you set in Eclipse are not affected.
+        Use at the end of every debug session, right after a debug_break_on
+        session, or when a run ended badly and it is unclear what is still
+        armed.
         """
         def work():
             sys, err = _debug_system(system)
@@ -1365,11 +1661,13 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("debug_listen")
     async def debug_listen(system: str, seconds: int = 0) -> str:
-        """Start waiting for a debuggee in the BACKGROUND; returns immediately.
+        """Start waiting in the BACKGROUND for a debuggee to hit a breakpoint;
+        returns immediately. Needs allow_debug.
 
-        Returning at once is the point: you must call run_class or run_http
-        WHILE the listener is waiting. Then call debug_poll to see whether it caught
-        anything. seconds=0 uses the system's debug_listen_seconds.
+        Call after setting breakpoints and BEFORE running the code: run_class
+        or run_http (or a Fiori click, a job…) must happen WHILE the listener
+        is waiting. Then call debug_poll to see whether it caught anything.
+        seconds=0 uses the system's debug_listen_seconds.
         """
         def work():
             sys, err = _debug_system(system)
@@ -1389,7 +1687,13 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("debug_poll")
     async def debug_poll(system: str) -> str:
-        """Debug session state: idle/listening/caught/attached/timeout/error."""
+        """Read the debug session state: idle / listening / caught / attached /
+        timeout / error, plus the output of a finished run. Needs allow_debug.
+
+        Use after debug_listen to see whether a breakpoint was hit, especially
+        when the code is started outside (Fiori click, background job, external
+        API call); on 'caught' call debug_attach.
+        """
         def work():
             sys, err = _debug_system(system)
             if err:
@@ -1399,7 +1703,10 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("debug_stop_listener")
     async def debug_stop_listener(system: str) -> str:
-        """Stop the background listener without releasing an attached debuggee."""
+        """Stop the background listener (stop waiting for a breakpoint) without
+        releasing a debuggee that is already attached. Needs allow_debug. To
+        let an attached debuggee finish: debug_detach.
+        """
         def work():
             sys, err = _debug_system(system)
             if err:
@@ -1410,7 +1717,12 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("debug_attach")
     async def debug_attach(system: str) -> str:
-        """Attach to the debuggee that was caught (see debug_poll)."""
+        """Attach to the debuggee that debug_poll, run_class or run_http reported
+        as 'caught'; returns the session state. Needs allow_debug.
+
+        Required before debug_stack, debug_variables, debug_set_variable,
+        debug_watchpoint and debug_step.
+        """
         def work():
             sys, err = _debug_system(system)
             if err:
@@ -1423,11 +1735,12 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("debug_detach")
     async def debug_detach(system: str) -> str:
-        """Let the debuggee run to the end and clear the session state.
+        """Release the attached debuggee so it runs to the end, and clear the
+        session state. Needs allow_debug.
 
-        Also returns the pending run's output if it finishes in time — this is
-        the only place to collect the output of a run that stopped at a
-        breakpoint.
+        Also returns the pending run_class / run_http output if it finishes in
+        time: the only place to collect the output of a run that stopped at a
+        breakpoint. Stop waiting without releasing: debug_stop_listener.
         """
         def work():
             sys, err = _debug_system(system)
@@ -1447,7 +1760,13 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("debug_stack")
     async def debug_stack(system: str) -> str:
-        """Call stack at the current stop."""
+        """Show the ABAP call stack at the current debugger stop (while attached).
+        Needs allow_debug.
+
+        Use for "where are we / how did we get here / which request or caller
+        triggered this" (OData request, RAP saver, where a message from
+        debug_break_on was raised).
+        """
         def work():
             sys, err = _debug_system(system)
             if err:
@@ -1461,10 +1780,13 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("debug_variables")
     async def debug_variables(system: str, names: list[str]) -> str:
-        """Values of named variables at the current stop, e.g. ["lv_total"].
+        """Read the values of named variables at the current debugger stop (while
+        attached), e.g. names=["lv_total"]; structure fields, table rows and
+        object attributes included. Needs allow_debug.
 
         Names must be given: the tenant has no working "list what is in scope"
-        call. Read the source (get_source) to find them.
+        call. Read the source (get_source) to find them. To change a value:
+        debug_set_variable.
         """
         def work():
             sys, err = _debug_system(system)
@@ -1487,9 +1809,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("debug_set_variable")
     async def debug_set_variable(system: str, name: str, value: str) -> str:
-        """Change one variable at the current stop, e.g. name="lv_total",
-        value="42"; the run continues with the new value. Returns the value
-        SAP now holds (converted to the variable's type)."""
+        """Change one variable at the current debugger stop (while attached), e.g.
+        name="lv_total", value="42"; the run continues with the new value.
+        Returns the value SAP now holds (converted to the variable's type).
+        Needs allow_debug.
+
+        Use to force another branch, skip an error or reproduce a case without
+        changing code. Read only: debug_variables.
+        """
         def work():
             sys, err = _debug_system(system)
             if err:
@@ -1506,7 +1833,15 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("debug_watchpoint")
     async def debug_watchpoint(system: str, variable: str = "",
                                condition: str = "") -> str:
-        """While attached: stop when a variable changes. variable="LV_TOTAL" sets one (condition: optional ABAP expression, e.g. "lv_total > 20"); then debug_step("stepContinue") stops right after each change. No variable: list watchpoints with old/current value. They end with the debug session."""
+        """Stop when a variable changes (while attached), or list the watchpoints.
+        Needs allow_debug.
+
+        Use for "where / when does this variable get changed or cleared".
+        variable="LV_TOTAL" sets one (condition: optional ABAP expression, e.g.
+        "lv_total > 20"); then debug_step("stepContinue") stops right after
+        each change. No variable: list watchpoints with old/current value. They
+        end with the debug session.
+        """
         def work():
             sys, err = _debug_system(system)
             if err:
@@ -1524,9 +1859,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
     @tool("debug_step")
     async def debug_step(system: str, step_type: str = "stepOver",
                          target_uri: str = "") -> str:
-        """Step once: stepInto/stepOver/stepReturn/stepContinue/stepRunToLine/
-        stepJumpToLine. Returns where it stopped (top frame) and why, when
-        SAP says or it is not the target line; debug_stack for all frames."""
+        """Move the attached debugger one step: step_type stepInto / stepOver
+        (default) / stepReturn / stepContinue (to the next breakpoint or
+        watchpoint) / stepRunToLine / stepJumpToLine (with target_uri). Needs
+        allow_debug.
+
+        Returns where it stopped (top frame) and why, when SAP says or it is
+        not the target line. All frames: debug_stack.
+        """
         def work():
             sys, err = _debug_system(system)
             if err:
@@ -1548,12 +1888,14 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
 
     @tool("run_class")
     async def run_class(system: str, name: str) -> str:
-        """Run a class implementing IF_OO_ADT_CLASSRUN and return its console
-        output (Eclipse's F9). Needs allow_debug.
+        """Run an ABAP console class (implements IF_OO_ADT_CLASSRUN, Eclipse's F9)
+        and return its console output. Executes real code: needs allow_debug.
 
-        Runs in the background on its own session, because a breakpoint stops
-        the very HTTP request that started the class. If it stops, this reports
-        'caught' — call debug_attach next.
+        Use to execute test or helper logic on the system. Runs in the
+        background on its own session, because a breakpoint stops the very HTTP
+        request that started the class; if it stops, this reports 'caught':
+        call debug_attach next. Code reached only by an HTTP request (OData,
+        RAP action, job class): run_http.
         """
         def work():
             sys, err = _debug_system(system)
@@ -1573,36 +1915,38 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
                        accept: str = "*/*",
                        headers: dict[str, str] | None = None,
                        api: bool = False, max_chars: int = 20000) -> str:
-        """Send one HTTP request to the tenant, in the background like
-        run_class: for code only an HTTP request reaches. Needs allow_debug.
-        Anything but GET changes real data.
+        """Send one HTTP request to the system (OData V2/V4, RAP action, ICF
+        service, job class, inbound SOAP/OData API) and return "HTTP <status>
+        <type>" and the body. Needs allow_debug. Anything but GET changes real
+        data.
+
+        Use for code only an HTTP request reaches, or to read an OData response
+        or $metadata. Runs in the background like run_class; if the request
+        stops at a breakpoint this reports 'caught': call debug_attach next.
+        The body is cut at max_chars (e.g. 60000 for a whole $metadata), also
+        on errors.
+
+        path is a path on the system, query included (sap-client is added):
+        - RAP behavior through the app's OData V4 service, e.g. an action: POST
+          /sap/opu/odata4/sap/<srvb>/srvd/sap/<srvd>/0001/<EntitySet>(<key>,IsActiveEntity=true)/SAP__self.<Action>
+          with body="{}", content_type="application/json", headers={"If-Match":
+          "*"}. Determinations/validations run on the create/PATCH/Activate
+          that triggers them; entity set names are the aliases in the SRVD.
+        - a job class through the ZSRV_ADT_PLUGIN_EXEC_JOBCLASS service: GET
+          /sap/bc/http/sap/zsrv_adt_plugin_exec_jobclass?classname=ZCL_X
+          returns the parameter JSON; POST the same path with it filled in as
+          body to run execute().
+        - body_base64 sends binary, e.g. an XLSX PUT to …/Attachment.
 
         api=True sends it to the system's api_url (default on S/4HANA Cloud:
         the system host plus "-api", e.g. my1-api.s4hana.cloud.sap) with basic
-        auth api_username/api_password — inbound SOAP/OData APIs of a
+        auth api_username/api_password: inbound SOAP/OData APIs of a
         communication arrangement, e.g. POST /sap/bc/srt/scs_ext/sap/<service>
-        with content_type="text/xml; charset=utf-8" and a SOAPAction header.
-        It runs inline as that communication user's CC… user: only a
-        debug_user set to that CC… user catches it, and a caught request
-        blocks this call. To debug one, send it from outside in the background
-        (a script with the same basic auth), then debug_poll → debug_attach.
-
-        path is a path on the tenant, query included (sap-client is added):
-        - RAP behavior through the app's OData V4 service, e.g. an action:
-          POST /sap/opu/odata4/sap/<srvb>/srvd/sap/<srvd>/0001/<EntitySet>(<key>,IsActiveEntity=true)/SAP__self.<Action>
-          body="{}", content_type="application/json", headers={"If-Match": "*"}.
-          Determinations/validations run on the create/PATCH/Activate that
-          triggers them; entity set names are the aliases in the SRVD.
-        - a job class through the ZSRV_ADT_PLUGIN_EXEC_JOBCLASS service:
-          GET  /sap/bc/http/sap/zsrv_adt_plugin_exec_jobclass?classname=ZCL_X
-          returns the parameter JSON; POST the same path with it filled in as
-          body to run execute().
-        body_base64 sends binary, e.g. an XLSX PUT to …/Attachment.
-
-        Returns "HTTP <status> <type>" and the body (cut at max_chars, e.g.
-        60000 for a whole $metadata), also on errors. If the
-        request stops at a breakpoint this reports 'caught' — call
-        debug_attach next.
+        with content_type="text/xml; charset=utf-8" and a SOAPAction header. It
+        runs inline as that communication user's CC… user: only a debug_user
+        set to that CC… user catches it, and a caught request blocks this call.
+        To debug one, send it from outside in the background (a script with the
+        same basic auth), then debug_poll → debug_attach.
         """
         def work():
             sys, err = _debug_system(system)
