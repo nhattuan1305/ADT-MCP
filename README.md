@@ -127,14 +127,7 @@ xcopy /E /I .claude\skills\sap-adt-* <project>\.claude\skills\
 
 This repo is also a Claude Code plugin. It brings the code, starts the
 server itself (stdio) and adds every `sap-adt-*` skill, in every project.
-The only prerequisite is [uv](https://docs.astral.sh/uv/); it downloads
-Python and the packages on first use.
-
-```powershell
-powershell -c "irm https://astral.sh/uv/install.ps1 | iex"   # once, then reopen Claude Code
-```
-
-In Claude Code:
+Nothing needs to be installed first. In Claude Code:
 
 ```
 /plugin marketplace add nhattuan1305/ADT-MCP
@@ -142,9 +135,12 @@ In Claude Code:
 /adt-mcp:admin
 ```
 
-`/adt-mcp:admin` opens the web admin on http://127.0.0.1:8766 to add the
-SAP systems and log in. The first start takes a minute or two (package
-download).
+`/adt-mcp:admin` checks the machine and asks before installing what is
+missing: [uv](https://docs.astral.sh/uv/) (it downloads Python and the
+packages), and a browser for SAP login only when neither Chrome nor Edge
+works. Then it opens the web admin on http://127.0.0.1:8766 to add the SAP
+systems and log in. The first run takes a minute or two (downloads). If uv
+was installed by it, restart Claude Code once.
 
 - Config and cookies live in `~/.adt-mcp/` (`systems.json`, `cookies/`), so
   plugin updates keep them. Copying a `systems.json` and `cookies/` there
