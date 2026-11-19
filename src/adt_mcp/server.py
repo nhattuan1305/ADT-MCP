@@ -34,6 +34,8 @@ def stale_note(started: float, folder: str) -> str:
     The server only loads its code at start: an edit without a restart leaves
     tools behaving like the old code while README and source say otherwise.
     """
+    if not os.path.isdir(folder):  # frozen exe: modules live inside the binary
+        return ""
     changed = sorted(f for f in os.listdir(folder) if f.endswith(".py")
                      and os.path.getmtime(os.path.join(folder, f)) > started)
     if not changed:

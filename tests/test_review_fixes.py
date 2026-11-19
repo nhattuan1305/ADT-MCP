@@ -268,6 +268,8 @@ def test_stale_note_names_files_changed_after_start(tmp_path):
     assert stale_note(mtime + 10, str(tmp_path)) == ""
     note = stale_note(mtime - 10, str(tmp_path))
     assert "debugger.py" in note and "restart" in note
+    # Frozen exe: the package folder does not exist on disk.
+    assert stale_note(0, str(tmp_path / "missing")) == ""
 
 
 def test_list_systems_and_check_connection_warn_about_stale_code(
