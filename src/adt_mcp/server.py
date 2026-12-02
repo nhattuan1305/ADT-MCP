@@ -19,7 +19,8 @@ from .adt_client import (ADTClient, LARGE_SOURCE_CHARS, check_write,
 from . import batch_objects as _batch
 from .push_local import push_local as _push_local
 from .preview_batch import data_preview_batch as _data_preview_batch
-from .cookie_refresh import refresh_cookies, interactive_login, cdp_capture
+from .cookie_refresh import (refresh_cookies, interactive_login, cdp_capture,
+                             load_proxy, save_proxy)
 from . import debugger as dbg
 from .debug_pool import DebugError, DebugSession, DebugSessionPool
 from .debug_session import DebugManager
@@ -2137,5 +2138,34 @@ def build_server(registry: SystemRegistry, adt: ADTClient) -> FastMCP:
             result = await anyio.to_thread.run_sync(
                 interactive_login, sys.url, sys.cookie_file)
         return JSONResponse({"result": result})
+
+    @mcp.custom_route("/api/proxy", methods=["GET"])
+    async def api_proxy_get(request: Request) -> JSONResponse:
+        d = load_proxy()
+        return JSONResponse({"enabled": bool(d.get("enabled")),
+                             "server": d.get("server", ""),
+                             "username": d.get("username", ""),
+                             "has_password": bool(d.get("password"))})
+
+    @mcp.custom_route("/api/proxy", methods=["POST"])
+    async def api_proxy_set(request: Request) -> JSONResponse:
+        """Save the browser proxy. Turning it off keeps the credentials;
+        blank password keeps the stored one; blank username forgets it."""
+        if (refused := _not_json(request)) is not None:
+            return refused
+        body = await request.json()
+        d = load_proxy()
+        d["enabled"] = bool(body.get("enabled"))
+        if d["enabled"] and not (body.get("username") or "").strip():
+            return JSONResponse({"ok": False, "result":
+                                 "Error: proxy username is required"})
+        d["server"] = body.get("server") or ""
+        d["username"] = body.get("username") or ""
+        if body.get("password"):
+            d["password"] = body["password"]
+        if not d["username"].strip():
+            d["password"] = ""
+        save_proxy(d)
+        return JSONResponse({"ok": True, "result": "OK: proxy saved"})
 
     return mcp

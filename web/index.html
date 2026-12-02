@@ -342,6 +342,7 @@ fieldset { border: none; margin: 0; padding: 0; min-width: 0; }
       <span class="dot" id="hostDot" style="margin:0"></span><span class="mono" id="hostText"></span>
     </span>
     <span class="spacer"></span>
+    <button class="btn" id="proxyBtn" type="button"><span data-icon="globe"></span><span class="lbl">Proxy</span></button>
     <button class="btn primary" id="addBtn" type="button"><span data-icon="plus"></span><span class="lbl">Thêm system</span></button>
   </div>
 </header>
@@ -578,6 +579,54 @@ fieldset { border: none; margin: 0; padding: 0; min-width: 0; }
     <div class="dlg-foot">
       <button class="btn" type="button" data-close id="addCancel">Huỷ</button>
       <button class="btn primary" type="submit" id="addSubmit"><span data-icon="globe"></span><span class="lbl">Mở Chrome &amp; đăng nhập</span></button>
+    </div>
+  </form>
+</dialog>
+
+<!-- ============ Proxy modal ============ -->
+<dialog class="modal" id="proxyDlg" aria-labelledby="proxyTitle">
+  <form id="proxyForm" novalidate style="display:contents">
+    <div class="dlg-head">
+      <div style="flex:1">
+        <h2 id="proxyTitle">Proxy cho trình duyệt</h2>
+        <div class="sub">Dùng khi Chrome lấy cookie bị proxy hỏi username/password. Áp dụng cho mọi system.</div>
+      </div>
+      <button class="btn ghost icon" type="button" data-close aria-label="Đóng"><span data-icon="x"></span></button>
+    </div>
+    <div class="dlg-body">
+      <fieldset class="group" id="g-proxy">
+        <legend class="sr-only">Proxy</legend>
+        <div class="switch-row">
+          <span class="switch"><input type="checkbox" role="switch" id="p-enabled" aria-describedby="p-enabled-desc"><span class="track"></span></span>
+          <div class="switch-text">
+            <label for="p-enabled">Dùng proxy có đăng nhập</label>
+            <p id="p-enabled-desc">Tắt = Chrome chạy như bình thường. Username/password vẫn được giữ để bật lại.</p>
+          </div>
+        </div>
+        <div class="dim" style="display:flex;flex-direction:column;gap:12px">
+          <div class="field">
+            <label for="p-server">Proxy server</label>
+            <input class="input mono" id="p-server" placeholder="http://proxy:8080" autocomplete="off" spellcheck="false">
+            <span class="help">Để trống = proxy hệ thống của Windows.</span>
+          </div>
+          <div class="grid2">
+            <div class="field">
+              <label for="p-username">Username</label>
+              <input class="input" id="p-username" autocomplete="off" spellcheck="false">
+              <span class="ferr" id="p-username-err" hidden></span>
+            </div>
+            <div class="field">
+              <label for="p-password">Password <span class="tag" id="p-pw-tag"></span></label>
+              <input class="input" id="p-password" type="password" autocomplete="new-password">
+            </div>
+          </div>
+        </div>
+      </fieldset>
+      <div class="form-error" id="proxyErr" role="alert" hidden><span data-icon="alert"></span><pre></pre></div>
+    </div>
+    <div class="dlg-foot">
+      <button class="btn" type="button" data-close>Huỷ</button>
+      <button class="btn primary" type="submit"><span data-icon="check"></span><span class="lbl">Lưu</span></button>
     </div>
   </form>
 </dialog>
@@ -1272,6 +1321,40 @@ $('#addForm').addEventListener('submit', async e => {
     showFormError('#addErr', text);
     setMode(mode);
   }
+});
+
+/* ================= Proxy ================= */
+const proxyDlg = $('#proxyDlg');
+const syncProxy = () => $('#g-proxy').classList.toggle('risk-on', $('#p-enabled').checked);
+$('#p-enabled').addEventListener('change', syncProxy);
+$('#p-username').addEventListener('input', () => setFieldError('p-username', ''));
+$('#proxyBtn').addEventListener('click', async () => {
+  let p;
+  try { p = await api('GET', '/api/proxy'); }
+  catch (err) { toast(err.message, { kind: 'err' }); return; }
+  $('#p-enabled').checked = !!p.enabled;
+  $('#p-server').value = p.server || '';
+  $('#p-username').value = p.username || '';
+  pwTag($('#p-pw-tag'), $('#p-password'), p.has_password);
+  setFieldError('p-username', '');
+  $('#proxyErr').hidden = true;
+  syncProxy();
+  proxyDlg.showModal();
+});
+$('#proxyForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const body = {
+    enabled: $('#p-enabled').checked,
+    server: $('#p-server').value.trim(),
+    username: $('#p-username').value.trim(),
+    password: $('#p-password').value,
+  };
+  if (body.enabled && !body.username) { setFieldError('p-username', 'Bắt buộc khi bật proxy.'); $('#p-username').focus(); return; }
+  let text;
+  try { text = resultText(await api('POST', '/api/proxy', body)); }
+  catch (err) { text = err.message; }
+  if (isOk(text)) { proxyDlg.close(); toast(body.enabled ? 'Đã bật proxy cho trình duyệt' : 'Đã tắt proxy', { kind: 'ok' }); }
+  else showFormError('#proxyErr', text);
 });
 
 /* ================= boot ================= */

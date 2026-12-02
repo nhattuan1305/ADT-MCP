@@ -8,3 +8,4 @@ systems.json
 *.log
 cookies/
 .claude/settings.local.json
+proxy.json

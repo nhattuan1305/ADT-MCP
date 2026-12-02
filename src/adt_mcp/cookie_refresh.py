@@ -8,12 +8,14 @@ Playwright is an optional dependency:
     pip install playwright
     python -m playwright install chromium
 """
+import json
 import os
 import re
 import time
+import urllib.request
 from pathlib import Path
 
-from .paths import cookies_dir
+from .paths import cookies_dir, proxy_path
 
 DEFAULT_TIMEOUT_MS = 30000
 
@@ -181,13 +183,51 @@ def _no_browser_error(last_err) -> RuntimeError:
         f"`python -m playwright install chromium`: {last_err}")
 
 
+def load_proxy() -> dict:
+    """The saved browser proxy {server, username, password}; {} if none."""
+    try:
+        with open(proxy_path(), encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def save_proxy(d: dict) -> None:
+    keep = {k: (d.get(k) or "").strip() for k in ("server", "username", "password")}
+    keep = {k: v for k, v in keep.items() if v}
+    keep["enabled"] = bool(d.get("enabled"))
+    with open(proxy_path(), "w", encoding="utf-8") as f:
+        json.dump(keep, f, indent=2)
+
+
+def _browser_proxy() -> dict | None:
+    """Playwright `proxy` option, or None to let the browser use the system
+    proxy as before. Only set when turned on in the web admin with a
+    username: an authenticating proxy otherwise pops a sign-in dialog on
+    every launch. Server defaults to the Windows/env proxy (urllib reads
+    the registry)."""
+    d = load_proxy()
+    if not d.get("enabled") or not d.get("username"):
+        return None
+    sys_proxy = urllib.request.getproxies()
+    server = d.get("server") or sys_proxy.get("https") or sys_proxy.get("http")
+    if not server:
+        return None
+    return {"server": server, "username": d["username"],
+            "password": d.get("password", "")}
+
+
 def _launch_browser(p, headless: bool):
     """Launch a throwaway browser with the same channel fallback as
     _open_persistent. Returns the Browser."""
     last_err = None
+    proxy = _browser_proxy()
     for channel in _channel_order():
         try:
             kwargs = {"headless": headless}
+            if proxy:
+                kwargs["proxy"] = proxy
             if channel:
                 kwargs["channel"] = channel
             return p.chromium.launch(**kwargs)
@@ -202,10 +242,13 @@ def _open_persistent(p, headless: bool, timeout_ms: int):
     with a persistent profile. Returns the BrowserContext."""
     user_data_dir = _profile_dir()
     last_err = None
+    proxy = _browser_proxy()
     for channel in _channel_order():
         try:
             kwargs = {"user_data_dir": user_data_dir, "headless": headless,
                       "args": ["--no-first-run", "--no-default-browser-check"]}
+            if proxy:
+                kwargs["proxy"] = proxy
             if channel:
                 kwargs["channel"] = channel
             ctx = p.chromium.launch_persistent_context(**kwargs)

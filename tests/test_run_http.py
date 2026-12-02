@@ -328,3 +328,36 @@ def test_debug_user_overrides_the_logged_on_user():
     manager = DebugManager(Pool())
     assert manager.user(system()) == "CB0000000009"
     assert manager.user(system(debug_user=" cc0000000002 ")) == "CC0000000002"
+
+
+def test_admin_proxy_hides_password_and_feeds_the_browser(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+    from adt_mcp import cookie_refresh
+
+    monkeypatch.setattr(cookie_refresh, "proxy_path",
+                        lambda: str(tmp_path / "proxy.json"))
+    monkeypatch.setattr(cookie_refresh.urllib.request, "getproxies",
+                        lambda: {"https": "http://sysproxy:9090"})
+    assert cookie_refresh._browser_proxy() is None  # nothing saved: unchanged
+
+    mcp = _server(tmp_path)
+    with TestClient(mcp.streamable_http_app(),
+                    base_url="http://127.0.0.1:8000") as client:
+        assert not client.post("/api/proxy", json={"enabled": True}).json()["ok"]
+        client.post("/api/proxy", json={"enabled": True, "username": "u1",
+                                        "password": "pw"})
+        client.post("/api/proxy", json={"enabled": True, "username": "u1",
+                                        "password": ""})
+        got = client.get("/api/proxy").json()
+        assert got == {"enabled": True, "server": "", "username": "u1",
+                       "has_password": True}
+        # Blank server: the system proxy, with the saved credentials.
+        assert cookie_refresh._browser_proxy() == {
+            "server": "http://sysproxy:9090", "username": "u1", "password": "pw"}
+        blocked = client.post("/api/proxy", content='{"enabled":false}',
+                              headers={"content-type": "text/plain"})
+        # Off: browser goes back to normal, credentials stay for next time.
+        client.post("/api/proxy", json={"enabled": False, "username": "u1"})
+    assert blocked.status_code == 415
+    assert cookie_refresh._browser_proxy() is None
+    assert cookie_refresh.load_proxy()["password"] == "pw"

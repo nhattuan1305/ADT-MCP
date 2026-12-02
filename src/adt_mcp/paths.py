@@ -31,6 +31,11 @@ def systems_path() -> str:
     return override or os.path.join(project_root(), "systems.json")
 
 
+def proxy_path() -> str:
+    """Browser proxy credentials for cookie login (gitignored, holds a secret)."""
+    return os.path.join(project_root(), "proxy.json")
+
+
 def web_dir() -> str:
     """Directory of the web admin's static files: ships with the code, so a
     checkout's web/ wins even when ADT_MCP_HOME moves the config elsewhere."""

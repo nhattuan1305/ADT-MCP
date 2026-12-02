@@ -98,9 +98,18 @@ default `full` exposes all 64, including the debugger.
 ADT_MCP_TOOLS=core python -m adt_mcp
 ```
 
+## Browser proxy (`proxy.json`)
+
+If the cookie-login browser stops at a proxy sign-in dialog, open
+**Proxy** in the web admin, turn it on and enter the proxy username and
+password. Server left blank = the Windows system proxy. It applies to every
+browser login (Add, Refresh, automatic re-login) except `mode: "cdp"`, which
+uses your own Chrome. Turning it off keeps the credentials for later. Saved
+in `<home>/proxy.json` (plaintext, gitignored). ADT HTTP calls do not use it.
+
 ## Security
 
-- `systems.json`, `cookies/`, `*-cookies.txt` hold session secrets and are
+- `systems.json`, `proxy.json`, `cookies/`, `*-cookies.txt` hold session secrets and are
   gitignored. Never commit them.
 - The server binds `127.0.0.1` only.
 - **Stored passwords are plaintext.** A `username`/`password` is only kept
