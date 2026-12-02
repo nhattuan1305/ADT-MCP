@@ -1,0 +1,22 @@
+{
+  "name": "adt-mcp",
+  "description": "SAP ABAP via ADT: starts the adt-mcp server for GitHub Copilot CLI and adds one skill per tool",
+  "author": { "name": "nhatpd" },
+  "repository": "https://github.com/nhattuan1305/ADT-MCP",
+  "license": "MIT",
+  "keywords": ["sap", "abap", "adt", "mcp"],
+  "skills": "./.claude/skills/",
+  "mcpServers": {
+    "sap-adt": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "--no-project", "--quiet", "python", "-c",
+               "import glob,os,subprocess,sys\n# Copilot does not document a plugin-root variable for legacy plugin MCP args: find the folder ourselves.\nh=os.environ.get('COPILOT_HOME') or os.path.expanduser('~/.copilot')\nc=[os.environ.get('PLUGIN_ROOT',''),os.environ.get('COPILOT_PLUGIN_ROOT',''),os.getcwd()]\nc+=sorted(glob.glob(os.path.join(h,'installed-plugins','*','*')),key=os.path.getmtime,reverse=True)\nr=next((p for p in c if p and os.path.isfile(os.path.join(p,'src','adt_mcp','__main__.py'))),None)\nif not r: sys.exit('adt-mcp: plugin folder not found under '+os.path.join(h,'installed-plugins'))\nsys.exit(subprocess.run(['uv','run','--no-project','--quiet','--with-editable',r+'[refresh]','python','-m','adt_mcp']).returncode)\n"],
+      "env": {
+        "ADT_MCP_TRANSPORT": "stdio",
+        "ADT_MCP_HOME": "~/.adt-mcp",
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

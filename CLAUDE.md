@@ -12,6 +12,9 @@ MCP server (Python, FastMCP) đọc/ghi ABAP qua SAP ADT, kèm web admin.
   Mẫu: `.claude/skills/TEMPLATE.md`.
 - `docs/`: tài liệu cho người đọc. `docs/tools.md` là mục lục tool.
 - `templates/CLAUDE.sap-adt.md`: file mẫu cho project dùng MCP này.
+- `.claude-plugin/plugin.json` (Claude Code) và `.github/plugin/plugin.json`
+  (Copilot CLI): hai manifest plugin, sửa cái này thì sửa cái kia;
+  `tests/test_plugin_manifest.py` bắt lệch.
 - `tests/`: pytest, không cần SAP.
 
 ## Chạy và test

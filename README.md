@@ -195,7 +195,12 @@ Notes:
   `systems.json` and `cookies/` there from another machine works too.
 - Skills appear as `adt-mcp:sap-adt-<tool>`, the server as
   `plugin:adt-mcp:sap-adt`. Do not also keep a `sap-adt` entry in the
-  project's `.mcp.json` (this repo has one): the tools would load twice.
+  project's `.mcp.json`: the tools would load twice.
+- This repo has no `.mcp.json` on purpose: Copilot CLI would take it over
+  the plugin's own server. To work on the server code with `run.bat`,
+  connect once with
+  `claude mcp add --transport http sap-adt http://127.0.0.1:8765/mcp`
+  (local scope, not committed).
 - Each Claude Code window runs its own server, so debug sessions are per
   window (see the stdio notes above).
 - Update to the latest commit: `/plugin marketplace update adt-mcp`. A
@@ -228,6 +233,52 @@ Notes:
    ```powershell
    Remove-Item -Recurse -Force "$env:USERPROFILE\.adt-mcp"
    ```
+
+### GitHub Copilot CLI plugin
+
+Copilot CLI installs the same repo as a plugin. It reads
+[.github/plugin/plugin.json](.github/plugin/plugin.json) (Copilot checks it
+before `.claude-plugin/`) and brings the server (stdio) and every
+`sap-adt-*` skill. Copilot documents no plugin-folder variable for this
+manifest format, so the server command finds the plugin itself under
+`~/.copilot/installed-plugins/` (or `$COPILOT_HOME`). Config and cookies are
+shared with the Claude Code plugin in `~/.adt-mcp/`. Prerequisite:
+[uv](https://docs.astral.sh/uv/).
+
+**1. Install** (in a terminal, or `/plugin …` inside `copilot`):
+
+```
+copilot plugin marketplace add nhattuan1305/ADT-MCP
+copilot plugin install adt-mcp@adt-mcp
+```
+
+While the repo is private, use
+`https://<github-user>@github.com/nhattuan1305/ADT-MCP.git` in the first
+command.
+
+**2. Set up the machine and add SAP systems.** Copilot has no
+`/adt-mcp:admin`; start the web admin from the installed plugin in a
+terminal (PowerShell):
+
+```powershell
+$p = "$env:USERPROFILE\.copilot\installed-plugins\adt-mcp\adt-mcp"
+uv run --no-project --with-editable "$p[refresh]" python -m adt_mcp.admin
+```
+
+It opens http://127.0.0.1:8766; add the systems as in step 4 above. Skip
+this step if the Claude Code plugin already set up `~/.adt-mcp` on this
+machine.
+
+**3. Check**: in `copilot`, run `/mcp` (the `sap-adt` server should be
+connected; the first start downloads packages, reconnect if it timed out),
+`/skills` (the `sap-adt-*` skills), then ask it to run `check_connection`.
+
+Update: `copilot plugin update adt-mcp`. Uninstall:
+`copilot plugin uninstall adt-mcp`, then
+`copilot plugin marketplace remove adt-mcp`.
+
+For the project context file, Copilot reads `AGENTS.md` or
+`.github/copilot-instructions.md`, not `CLAUDE.md` (see below).
 
 ### Project context for the agent
 
